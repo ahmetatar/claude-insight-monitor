@@ -85,7 +85,7 @@ const RULES = [
     label: 'session title',
     group: 'background',
     note: 'names the session for the resume list',
-    test: (c) => /Generate a concise, sentence-case title/.test(c.system),
+    test: (c) => /Generate a concise, sentence-case title|You are naming a coding session/.test(c.system),
   },
   {
     id: 'compaction',
@@ -152,4 +152,38 @@ function classify(turn) {
   return result;
 }
 
-module.exports = { classify, RULES };
+/**
+ * The title Claude Code gave the session — its own background call answers with
+ * `{"title": "..."}`. A UUID in the session list says nothing; this does. The
+ * latest one wins, since Claude Code renames a session as it drifts.
+ */
+function sessionTitle(turns) {
+  for (let i = (turns || []).length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    const call = classify(turn);
+    if (!call || call.id !== 'title') continue;
+    const title = titleFromResponse(turn.response);
+    if (title) return title;
+  }
+  return null;
+}
+
+function titleFromResponse(response) {
+  const content = (response && response.content) || [];
+  const text = content
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('')
+    .trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    if (parsed && typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
+  } catch {
+    /* not JSON — fall through to the raw line */
+  }
+  const line = text.split('\n')[0].trim();
+  return line && line.length <= 120 ? line : null;
+}
+
+module.exports = { classify, RULES, sessionTitle, titleFromResponse };

@@ -9,17 +9,25 @@ const THEME_KEY = 'cmon:theme';
 let DARK = document.documentElement.classList.contains('dark');
 
 const PALETTES = {
-  dark: { ink: '#EFEEF4', dim: '#A0A6BA', edge: '#363C48', panel: '#101216', accent: '#E8825C' },
-  light: { ink: '#14151A', dim: '#6A6E7E', edge: '#E2E2EA', panel: '#FFFFFF', accent: '#C4562F' },
+  dark: {
+    ink: '#EEEAF2', dim: '#A3A5C2', edge: '#23274B', panel: '#0E1024', accent: '#E3C07A',
+    ember: '#E8907E', signal: '#7FB8FF', warn: '#FF9F5A', danger: '#FF5E6C',
+    track: 'rgba(190,200,255,0.10)', grid: 'rgba(227,192,122,0.06)',
+  },
+  light: {
+    ink: '#15162B', dim: '#5C5E78', edge: '#DCD8E2', panel: '#FFFEFB', accent: '#9A7424',
+    ember: '#B9573F', signal: '#2F64C8', warn: '#B4621A', danger: '#C2343C',
+    track: 'rgba(21,22,43,0.11)', grid: 'rgba(90,70,30,0.07)',
+  },
 };
 
 const THEME = {};
 
 const SERIES = [
-  { key: 'input_tokens', label: 'input', dark: '#7C9BFF', light: '#4A6FE3', color: '' },
-  { key: 'cache_creation_input_tokens', label: 'cache write', dark: '#E8825C', light: '#C4562F', color: '' },
-  { key: 'cache_read_input_tokens', label: 'cache read', dark: '#4FC0AE', light: '#2F7F76', color: '' },
-  { key: 'output_tokens', label: 'output', dark: '#E3B44A', light: '#B98407', color: '' },
+  { key: 'input_tokens', label: 'input', dark: '#8C97AD', light: '#5F6A82', color: '' },
+  { key: 'cache_creation_input_tokens', label: 'cache write', dark: '#E8907E', light: '#B9573F', color: '' },
+  { key: 'cache_read_input_tokens', label: 'cache read', dark: '#E3C07A', light: '#9A7424', color: '' },
+  { key: 'output_tokens', label: 'output', dark: '#F4EFE6', light: '#3A3550', color: '' },
 ];
 
 /* Everything the model had to read this turn — the three input-side series. */
@@ -37,7 +45,7 @@ function applyPalette() {
 
 applyPalette();
 
-const MONO = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
+const MONO = '"JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 
 const state = {
   sessions: [],
@@ -47,6 +55,8 @@ const state = {
   /* True once the user picks a turn other than the newest one: live turns keep
      streaming in, but the selection stays put instead of jumping to the tail. */
   pinned: false,
+  /* A live turn arrived while the inspector was open; show it on close. */
+  followPending: false,
   /* sessionId whose delete button is armed — the second click is the one that
      actually deletes, so a stray click can never drop a capture. */
   pendingDelete: null,
@@ -72,6 +82,9 @@ const state = {
      rather than things that belong on every turn. */
   tools: null,
   topology: null,
+  /* Cards rise in once per session, not on every turn change — clicking
+     through the ribbon should feel like turning a dial, not reloading. */
+  intro: true,
 };
 
 let historyChart = null;
@@ -126,6 +139,113 @@ function compactNum(n) {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* ------------------------------------------------------------ readouts */
+
+/* Big numbers roll from the value last shown to the new one, so a live turn
+   arriving reads as the instrument moving rather than the page reloading. The
+   last value is keyed by slot, not by element: every render rebuilds the DOM. */
+const lastShown = new Map();
+const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function countUp(node, key, to, format) {
+  if (!node) return;
+  const from = lastShown.has(key) ? lastShown.get(key) : 0;
+  lastShown.set(key, to);
+  if (REDUCED_MOTION || from === to || !Number.isFinite(to)) {
+    node.textContent = format(to);
+    return;
+  }
+  const start = performance.now();
+  const span = 700;
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / span);
+    const eased = 1 - Math.pow(1 - t, 3);
+    node.textContent = format(from + (to - from) * eased);
+    if (t < 1 && node.isConnected) requestAnimationFrame(step);
+    else node.textContent = format(to);
+  };
+  requestAnimationFrame(step);
+}
+
+/* Animate every `[data-count]` under a root: the cell carries the number and
+   names the formatter, so render code stays string templates. */
+const FORMATS = {
+  compact: (v) => compactNum(Math.round(v)),
+  money: (v) => money(v),
+  pct0: (v) => `${Math.round(v)}%`,
+  pct: (v) => `${v < 10 && v > 0 ? v.toFixed(1) : Math.round(v)}%`,
+  ms: (v) => ms(v),
+};
+
+function animateCounts(root, prefix) {
+  if (!root) return;
+  root.querySelectorAll('[data-count]').forEach((node, i) => {
+    const to = Number(node.dataset.count);
+    const format = FORMATS[node.dataset.fmt] || FORMATS.compact;
+    countUp(node, `${prefix}:${node.dataset.key || i}`, to, format);
+  });
+}
+
+/* A trend line small enough to sit under a number: area, line, and a lit dot
+   on the newest point. Purely a shape — the number above it carries the value. */
+let sparkSeq = 0;
+function sparkline(values, color, { height = 40 } = {}) {
+  const clean = values.map((v) => (Number.isFinite(v) ? v : 0));
+  if (clean.length < 2) return '';
+  const w = 200;
+  const h = height;
+  const max = Math.max(...clean);
+  const min = Math.min(0, ...clean);
+  const span = max - min || 1;
+  const pts = clean.map((v, i) => [
+    (i / (clean.length - 1)) * w,
+    h - 4 - ((v - min) / span) * (h - 10),
+  ]);
+  const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join('');
+  const area = `${line}L${w},${h}L0,${h}Z`;
+  const id = `spark-${++sparkSeq}`;
+  const [lx, ly] = pts[pts.length - 1];
+  return `<svg class="kpi-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="${color}" stop-opacity="${DARK ? 0.38 : 0.22}" />
+      <stop offset="100%" stop-color="${color}" stop-opacity="0" />
+    </linearGradient></defs>
+    <path d="${area}" fill="url(#${id})" />
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"
+      style="${DARK ? `filter:drop-shadow(0 0 4px ${color})` : ''}" />
+    <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.4" fill="${color}" vector-effect="non-scaling-stroke" />
+  </svg>`;
+}
+
+/* "resets in 2h 14m · 16:00" from an absolute instant. A capture is read
+   later than it was taken, so a reset already behind us says so plainly. */
+function untilText(iso) {
+  if (!iso) return null;
+  const at = new Date(iso);
+  const diff = at.getTime() - Date.now();
+  const abs = Math.abs(diff);
+  const mins = Math.round(abs / 60_000);
+  const span =
+    mins < 60
+      ? `${mins}m`
+      : mins < 48 * 60
+      ? `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`
+      : `${Math.floor(mins / 1440)}d ${Math.floor((mins % 1440) / 60)}h`;
+  const sameDay = at.toDateString() === new Date().toDateString();
+  const clock = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const when = sameDay
+    ? clock
+    : abs < 6 * 86_400_000
+    ? `${at.toLocaleDateString([], { weekday: 'short' })} ${clock}`
+    : at.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  return diff > 0 ? `resets in ${span} · ${when}` : `reset ${span} ago · ${when}`;
+}
+
+function median(values) {
+  const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  return sorted.length ? sorted[Math.floor(sorted.length / 2)] : null;
 }
 
 function usageOf(turn) {
@@ -227,6 +347,7 @@ async function selectSession(sessionId) {
   });
   state.turnIndex = state.turns.length - 1;
   state.pinned = false;
+  state.intro = true;
   renderSessionList();
   renderDetail();
 }
@@ -248,6 +369,7 @@ function selectTurn(i) {
 function renderLiveTail() {
   if (!state.turns[state.turnIndex]) return;
   renderRibbon();
+  renderKpis();
   renderHistory();
 }
 
@@ -301,13 +423,20 @@ function renderSessionList() {
     card.type = 'button';
     card.className = 'session-card';
     card.dataset.active = String(active);
+    /* The title Claude Code gave the session says what it was about; the id
+       only says which file it is. The id stays, small, for telling two
+       untitled sessions apart. */
+    const shortId = String(s.sessionId).slice(0, 8);
+    card.title = s.sessionId;
     card.innerHTML = `
-      <span class="block font-mono text-[11.5px] truncate ${
-        active ? 'text-accent dark:text-accent-dk font-semibold' : 'text-ink dark:text-ink-dk'
-      }">${escapeHtml(s.sessionId)}</span>
-      <span class="mt-1 flex justify-between text-[11.5px] tabular-nums text-dim dark:text-dim-dk">
+      <span class="block text-[13px] leading-snug truncate ${
+        active ? 'text-ink dark:text-ink-dk font-semibold' : 'text-ink/85 dark:text-ink-dk/85 font-medium'
+      }">${escapeHtml(s.title || 'Untitled session')}</span>
+      <span class="mt-1.5 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-dim dark:text-dim-dk">
+        <span class="${active ? 'text-accent dark:text-accent-dk' : ''}">${escapeHtml(shortId)}</span>
+        <span class="opacity-50">/</span>
         <span>${s.turnCount} turn${s.turnCount === 1 ? '' : 's'}</span>
-        <span>${escapeHtml(relativeTime(s.lastActiveAt))}</span>
+        <span class="ml-auto">${escapeHtml(relativeTime(s.lastActiveAt))}</span>
       </span>`;
     card.onclick = () => {
       state.pendingDelete = null;
@@ -356,6 +485,11 @@ function renderSessionList() {
 
 function renderDetail() {
   const container = el('detail');
+  /* The rebuild briefly empties the page; without this the browser clamps
+     the scroll to the top and a live turn yanks the reader away. */
+  const scrollY = window.scrollY;
+  state.followPending = false;
+  container.style.minHeight = `${container.offsetHeight}px`;
   container.innerHTML = '';
   closeDrawer(); // its content belongs to the turn being replaced
 
@@ -366,13 +500,17 @@ function renderDetail() {
 
   const turn = state.turns[state.turnIndex];
   if (!turn) {
+    container.style.minHeight = '';
     container.appendChild(el('tpl-empty').content.cloneNode(true));
     return;
   }
 
   container.appendChild(el('tpl-detail').content.cloneNode(true));
+  container.classList.toggle('intro', state.intro);
+  state.intro = false;
 
   renderRibbon();
+  renderKpis();
   renderGauge(turn);
   renderStats(turn);
   renderCalls();
@@ -392,6 +530,8 @@ function renderDetail() {
 
   wireCards();
   balanceDash();
+  container.style.minHeight = '';
+  window.scrollTo(0, scrollY);
 
   el('json-expand').onclick = () => container.querySelectorAll('.json-view details').forEach((d) => (d.open = true));
   el('json-collapse').onclick = () => container.querySelectorAll('.json-view details').forEach((d, i) => (d.open = i === 0));
@@ -464,6 +604,20 @@ function balanceDash() {
     setSpan(a, b.hidden);
     setSpan(b, a.hidden);
   }
+  /* Panel numbers follow what is on screen, so they stay a clean 01…NN
+     whichever cards this session has. */
+  let n = 0;
+  for (const card of document.querySelectorAll('#detail .card')) {
+    const toggle = card.querySelector('.card-toggle');
+    if (!toggle) continue;
+    let idx = toggle.querySelector('.card-idx');
+    if (!idx) {
+      idx = document.createElement('span');
+      idx.className = 'card-idx';
+      toggle.insertBefore(idx, toggle.querySelector('h3'));
+    }
+    idx.textContent = card.hidden ? '' : String(++n).padStart(2, '0');
+  }
 }
 
 function wireCards() {
@@ -524,7 +678,9 @@ function renderRibbon() {
 
   const turn = state.turns[state.turnIndex];
   const time = turn.timestamp ? new Date(turn.timestamp).toLocaleTimeString() : '—';
-  el('ribbon-title').textContent = `Turn ${state.turnIndex + 1} / ${state.turns.length}`;
+  el('ribbon-title').innerHTML = `Turn <span class="text-accent dark:text-accent-dk">${state.turnIndex + 1}</span><span class="text-dim dark:text-dim-dk font-normal"> / ${state.turns.length}</span>`;
+  const session = state.sessions.find((s) => s.sessionId === state.sessionId);
+  el('ribbon-session').textContent = (session && session.title) || 'Turns';
   const follow = el('turn-follow');
   follow.hidden = !state.pinned;
   follow.onclick = () => selectTurn(state.turns.length - 1);
@@ -533,7 +689,6 @@ function renderRibbon() {
     time,
     turn.request?.model || 'unknown model',
     call ? call.label : null,
-    call && call.entrypoint ? call.entrypoint : null,
     turn.status && turn.status >= 400 ? `HTTP ${turn.status}` : null,
   ]
     .filter(Boolean)
@@ -549,7 +704,7 @@ function renderRibbon() {
 
 /* --------------------------------------------------------- context gauge */
 
-const GAUGE_R = 66;
+const GAUGE_R = 78;
 const GAUGE_C = 2 * Math.PI * GAUGE_R;
 
 function renderGauge(turn) {
@@ -559,16 +714,44 @@ function renderGauge(turn) {
   const used = contextTokens(turn);
 
   const ns = 'http://www.w3.org/2000/svg';
-  svg.innerHTML = '';
+  const make = (name, attrs) => {
+    const node = document.createElementNS(ns, name);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  };
+  svg.innerHTML = `<defs>
+    <filter id="gauge-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="${DARK ? 3.2 : 1.2}" result="b" />
+      <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  </defs>`;
 
-  const track = document.createElementNS(ns, 'circle');
-  track.setAttribute('cx', '80');
-  track.setAttribute('cy', '80');
-  track.setAttribute('r', String(GAUGE_R));
-  track.setAttribute('fill', 'none');
-  track.setAttribute('stroke', THEME.edge);
-  track.setAttribute('stroke-width', '13');
-  svg.appendChild(track);
+  /* A bezel of ticks, one per 2% of the window, every tenth one longer: the
+     dial can be read by eye without the number in the middle. */
+  const ticks = make('g', {});
+  for (let i = 0; i < 50; i++) {
+    const angle = (i / 50) * Math.PI * 2;
+    const major = i % 5 === 0;
+    const r1 = major ? 90 : 92.5;
+    const r2 = 96;
+    const lit = i / 50 < used / limit;
+    ticks.appendChild(
+      make('line', {
+        x1: 100 + r1 * Math.cos(angle),
+        y1: 100 + r1 * Math.sin(angle),
+        x2: 100 + r2 * Math.cos(angle),
+        y2: 100 + r2 * Math.sin(angle),
+        stroke: lit ? THEME.accent : THEME.dim,
+        'stroke-opacity': lit ? 0.9 : major ? 0.45 : 0.22,
+        'stroke-width': major ? 1.4 : 1,
+        'stroke-linecap': 'round',
+      })
+    );
+  }
+  svg.appendChild(ticks);
+
+  svg.appendChild(make('circle', { cx: 100, cy: 100, r: GAUGE_R, fill: 'none', stroke: THEME.track, 'stroke-width': 12 }));
+  svg.appendChild(make('circle', { cx: 100, cy: 100, r: GAUGE_R - 12, fill: 'none', stroke: THEME.track, 'stroke-width': 1, 'stroke-dasharray': '2 4' }));
 
   let offset = 0;
   for (const s of CONTEXT_KEYS.map((k) => SERIES.find((x) => x.key === k))) {
@@ -576,44 +759,50 @@ function renderGauge(turn) {
     if (!value) continue;
     const frac = Math.min(1, value / limit);
     const len = frac * GAUGE_C;
-    const arc = document.createElementNS(ns, 'circle');
-    arc.setAttribute('cx', '80');
-    arc.setAttribute('cy', '80');
-    arc.setAttribute('r', String(GAUGE_R));
-    arc.setAttribute('fill', 'none');
-    arc.setAttribute('stroke', s.color);
-    arc.setAttribute('stroke-width', '13');
-    arc.setAttribute('stroke-linecap', 'round');
-    arc.setAttribute('stroke-dasharray', `${Math.max(0, len - 2)} ${GAUGE_C}`);
-    arc.setAttribute('stroke-dashoffset', String(-offset));
+    const arc = make('circle', {
+      cx: 100,
+      cy: 100,
+      r: GAUGE_R,
+      fill: 'none',
+      stroke: s.color,
+      'stroke-width': 12,
+      'stroke-linecap': 'round',
+      'stroke-dasharray': `${Math.max(0, len - 2)} ${GAUGE_C}`,
+      'stroke-dashoffset': -offset,
+      filter: 'url(#gauge-glow)',
+    });
     arc.innerHTML = `<title>${escapeHtml(s.label)}: ${compactNum(value)}</title>`;
     svg.appendChild(arc);
     offset += len;
   }
 
   const pct = (used / limit) * 100;
-  el('gauge-pct').textContent = used ? `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}%` : '—';
-  el('gauge-cap').textContent = `${compactNum(used)} of ${compactNum(limit)} ctx`;
-  el('context-sub').textContent = `${turn.request?.model || 'unknown model'} · ${compactNum(limit)} limit`;
+  const pctNode = el('gauge-pct');
+  pctNode.classList.toggle('is-empty', !used);
+  if (used) countUp(pctNode, 'gauge', pct, FORMATS.pct);
+  else pctNode.textContent = '—';
+  el('gauge-cap').textContent = `${compactNum(used)} / ${compactNum(limit)}`;
+  el('context-sub').textContent = `${turn.request?.model || 'unknown model'} · ${compactNum(limit)} window`;
 }
 
 /* ------------------------------------------------------------ stat tiles */
 
 function renderStats(turn) {
   const usage = usageOf(turn);
-  el('usage-stats').innerHTML = SERIES.map((s) => {
+  const root = el('usage-stats');
+  root.innerHTML = SERIES.map((s) => {
     const v = usage[s.key];
     return `
-      <div class="min-w-0">
-        <dt class="flex items-center gap-2 font-mono text-[11.5px] uppercase tracking-[0.12em] text-dim dark:text-dim-dk">
-          <span class="w-1.5 h-1.5 rounded-full inline-block shrink-0" style="background:${s.color}"></span>
+      <div class="usage-cell min-w-0" style="--c:${s.color}">
+        <dt class="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-dim dark:text-dim-dk">
           <span class="truncate">${escapeHtml(s.label)}</span>
         </dt>
-        <dd class="m-0 mt-2.5 text-[30px] font-semibold tracking-[-0.035em] tabular-nums leading-none ${
-          v == null ? 'text-dim dark:text-dim-dk' : ''
-        }">${v == null ? '—' : compactNum(v)}</dd>
+        <dd class="m-0 mt-3 text-[34px] font-semibold tracking-[-0.04em] tabular-nums leading-none num ${
+          v == null ? 'is-empty' : ''
+        }" ${v == null ? '' : `data-count="${Number(v)}" data-key="${s.key}"`}>${v == null ? '—' : compactNum(v)}</dd>
       </div>`;
   }).join('');
+  animateCounts(root, 'usage');
 }
 
 /* ----------------------------------------------------------------- tools */
@@ -681,7 +870,7 @@ function renderTools() {
   );
 
   el('tools-foot').innerHTML = lines
-    .map((line) => `<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">${line}</div>`)
+    .map((line) => `<div class="foot-line">${line}</div>`)
     .join('');
 }
 
@@ -761,7 +950,7 @@ function renderPromptChanges() {
   const foot = el('prompt-foot');
   if (!changes.length) {
     foot.innerHTML =
-      '<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">unchanged across every turn of this session</div>';
+      '<div class="foot-line">unchanged across every turn of this session</div>';
     return;
   }
 
@@ -777,7 +966,7 @@ function renderPromptChanges() {
 
   foot.innerHTML = `
     <div class="flex flex-col gap-3">
-      <div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">the system prompt changed on ${
+      <div class="foot-line">the system prompt changed on ${
         changes.length
       } turn${changes.length === 1 ? '' : 's'} — each one also ends the cached prefix there</div>
       <div class="flex flex-wrap gap-2">${chips}</div>
@@ -865,7 +1054,7 @@ function renderThreads() {
   }
   lines.push('which call spawned which thread is inferred from ordering, not stated on the wire');
   el('threads-foot').innerHTML = lines
-    .map((line) => `<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">${line}</div>`)
+    .map((line) => `<div class="foot-line">${line}</div>`)
     .join('');
 }
 
@@ -1148,7 +1337,7 @@ function renderReplayResult() {
       result.replay.text
         ? `<div class="mt-7">
             <div class="label-eyebrow mb-3">What it said this time</div>
-            <div class="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap max-h-[260px] overflow-auto">${escapeHtml(
+            <div class="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap max-h-[260px] overflow-auto scroll-pad">${escapeHtml(
               result.replay.text
             )}</div>
           </div>`
@@ -1337,67 +1526,140 @@ function renderNetwork(turn) {
   }
   card.hidden = false;
 
-  el('network-sub').textContent = [
+  /* The request id is only useful when quoting a turn to support, so it rides
+     along as a tooltip instead of taking the card's subtitle. */
+  const sub = el('network-sub');
+  sub.textContent = [
     net.status ? `HTTP ${net.status}` : null,
-    net.requestId ? net.requestId : null,
+    net.retryCount ? `after ${net.retryCount} SDK retr${net.retryCount === 1 ? 'y' : 'ies'}` : 'first attempt',
   ]
     .filter(Boolean)
     .join(' · ');
+  sub.title = net.requestId ? `request id ${net.requestId}` : '';
+
+  /* Each figure is read against the session's median: "4.1s to first byte"
+     means nothing until you know the usual is 1.2s. */
+  const measured = state.turns.filter((t) => t.network && t.network.recorded).map((t) => t.network);
+  const medTtfb = median(measured.map((n) => n.ttfbMs));
+  const medRate = median(measured.map((n) => n.tokensPerSecond).filter(Boolean));
+  const versus = (value, typical) => {
+    if (value == null || !typical || measured.length < 3) return null;
+    const ratio = value / typical;
+    if (ratio > 1.15) return `${ratio.toFixed(1)}× session median`;
+    if (ratio < 0.87) return `${(1 / ratio).toFixed(1)}× faster than median`;
+    return 'about the session median';
+  };
 
   const cells = [
-    ['time to first byte', ms(net.ttfbMs), 'queue + prompt'],
-    ['generating', ms(net.streamMs), net.tokensPerSecond ? `${net.tokensPerSecond.toFixed(1)} tok/s` : null],
-    ['total', ms(net.durationMs), null],
-    ['on the wire', bytes(net.bytes && net.bytes.request), net.bytes ? `${bytes(net.bytes.response)} back` : null],
+    ['first byte', net.ttfbMs, 'ms', versus(net.ttfbMs, medTtfb) || 'queue + prompt processing'],
+    [
+      'generating',
+      net.streamMs,
+      'ms',
+      net.tokensPerSecond
+        ? `${net.tokensPerSecond.toFixed(1)} tok/s${medRate && measured.length >= 3 ? ` · median ${medRate.toFixed(0)}` : ''}`
+        : null,
+    ],
+    ['total', net.durationMs, 'ms', null],
+    ['sent', net.bytes ? net.bytes.request : null, 'bytes', net.bytes ? `${bytes(net.bytes.response)} back` : null],
   ];
-  el('network-stats').innerHTML = cells
+  const root = el('network-stats');
+  root.innerHTML = cells
     .map(
-      ([label, value, sub]) => `
+      ([label, value, unit, sub]) => `
       <div class="min-w-0">
-        <dt class="font-mono text-[11.5px] uppercase tracking-[0.12em] text-dim dark:text-dim-dk truncate">${escapeHtml(label)}</dt>
-        <dd class="m-0 mt-2.5 text-[26px] font-semibold tracking-[-0.035em] tabular-nums leading-none">${escapeHtml(value)}</dd>
-        ${sub ? `<div class="mt-2 font-mono text-[11.5px] text-dim dark:text-dim-dk">${escapeHtml(sub)}</div>` : ''}
+        <dt class="font-mono text-[11px] uppercase tracking-[0.14em] text-dim dark:text-dim-dk truncate">${escapeHtml(label)}</dt>
+        <dd class="m-0 mt-3 text-[23px] font-semibold tracking-[-0.035em] tabular-nums leading-none num ${value == null ? 'is-empty' : ''}"
+          ${unit === 'ms' && value != null ? `data-count="${value}" data-fmt="ms" data-key="${label}"` : ''}>${escapeHtml(
+          unit === 'ms' ? ms(value) : bytes(value)
+        )}</dd>
+        ${sub ? `<div class="mt-2 font-mono text-[11px] leading-snug text-dim dark:text-dim-dk">${escapeHtml(sub)}</div>` : ''}
       </div>`
     )
     .join('');
+  animateCounts(root, 'net');
 
   renderRateLimits(net);
   renderNetworkFoot(net);
 }
 
+/* The subscription windows as a person reads them: how much of each is used,
+   which one is the binding limit right now, when it refills, and how much of
+   it this session has eaten. The raw headers carry the same facts as a
+   fraction, a claim name and a unix timestamp. */
+function limitColour(used) {
+  if (used == null) return 'var(--dim)';
+  if (used >= 0.9) return 'var(--danger)';
+  if (used >= 0.7) return 'var(--warn)';
+  return 'var(--signal)';
+}
+
+/* How far a window moved during this session: the earliest turn up to the
+   selected one that reports the same window with the same reset instant, so a
+   window that rolled over mid-session is not counted as negative usage. */
+function sessionDelta(row) {
+  if (row.used == null || !row.resetAt) return null;
+  for (let i = 0; i <= state.turnIndex; i++) {
+    const net = state.turns[i] && state.turns[i].network;
+    const match = net && net.rateLimits && net.rateLimits.find((r) => r.resource === row.resource);
+    if (match && match.used != null && match.resetAt === row.resetAt) {
+      return { delta: row.used - match.used, fromTurn: i };
+    }
+  }
+  return null;
+}
+
 function renderRateLimits(net) {
   const wrap = el('network-limits-wrap');
-  if (!net.rateLimits.length) {
+  const rows = (net.rateLimits || []).filter((r) => r.used != null || r.status);
+  if (!rows.length) {
     wrap.hidden = true;
     return;
   }
   wrap.hidden = false;
 
-  el('network-limits').innerHTML = net.rateLimits
+  const subscription = rows.some((r) => r.resource.startsWith('unified-'));
+  el('network-limits-note').textContent = subscription
+    ? 'subscription windows · as of this turn'
+    : 'API rate limits · as of this turn';
+
+  el('network-limits').innerHTML = rows
     .map((row) => {
-      const share = row.share == null ? null : Math.max(0, Math.min(1, row.share));
-      const colour = share == null || share > 0.3 ? 'var(--signal)' : share > 0.1 ? 'var(--warn)' : 'var(--danger)';
+      const used = row.used == null ? null : Math.max(0, Math.min(1, row.used));
+      const colour = row.status === 'rejected' ? 'var(--danger)' : limitColour(used);
+      const pct = used == null ? null : Math.round(used * 100);
+      const delta = sessionDelta(row);
+      const notes = [];
+      if (row.limit != null) notes.push(`${compactNum(row.remaining)} of ${compactNum(row.limit)} left`);
+      if (delta && delta.fromTurn < state.turnIndex) {
+        const pts = Math.round(delta.delta * 100);
+        if (pts >= 1) notes.push(`+${pts}% during this session`);
+        else if (row.used > 0) notes.push('<1% during this session');
+      }
+      const reset = untilText(row.resetAt);
+      if (reset) notes.push(reset);
+
+      const statusTone = row.status === 'rejected' ? 'var(--danger)' : row.status === 'allowed_warning' ? 'var(--warn)' : null;
       return `
-      <div class="stat-row">
-        <div class="min-w-0 flex items-center gap-2.5">
-          <span class="font-mono text-[12px] truncate">${escapeHtml(row.resource)}</span>
-          ${row.status ? `<span class="font-mono text-[11.5px] text-dim dark:text-dim-dk">${escapeHtml(row.status)}</span>` : ''}
-        </div>
-        <div class="font-mono text-[12px] tabular-nums text-right shrink-0">
-          ${row.remaining != null ? escapeHtml(String(row.remaining)) : '—'}${
-            row.limit != null ? `<span class="text-dim dark:text-dim-dk"> / ${escapeHtml(String(row.limit))}</span>` : ''
+      <div class="limit-row">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span class="text-[14px] font-semibold tracking-tight truncate">${escapeHtml(row.label)}</span>
+          ${
+            row.binding
+              ? '<span class="tag" style="color:var(--accent)" title="The window Anthropic reports as the one currently limiting you">binding</span>'
+              : ''
           }
+          ${statusTone ? `<span class="tag" style="color:${statusTone}">${escapeHtml(row.statusLabel)}</span>` : ''}
+          <span class="ml-auto text-[22px] font-semibold tracking-[-0.03em] tabular-nums leading-none" style="color:${colour}">${
+            pct == null ? '—' : `${pct}<span class="text-[13px] opacity-70">%</span>`
+          }</span>
         </div>
         ${
-          share == null
+          used == null
             ? ''
-            : `<div class="stat-share"><span style="width:${(share * 100).toFixed(1)}%;background:${colour}"></span></div>`
+            : `<div class="limit-track"><span style="width:${(used > 0 ? Math.max(used * 100, 0.8) : 0).toFixed(1)}%;background:${colour};box-shadow:0 0 12px -1px ${colour}"></span></div>`
         }
-        ${
-          row.reset
-            ? `<div class="font-mono text-[11.5px] text-dim dark:text-dim-dk">resets ${escapeHtml(String(row.reset))}</div>`
-            : ''
-        }
+        ${notes.length ? `<div class="mt-2.5 font-mono text-[11px] text-dim dark:text-dim-dk">${notes.map(escapeHtml).join(' · ')}</div>` : ''}
       </div>`;
     })
     .join('');
@@ -1441,7 +1703,7 @@ function renderNetworkFoot(net) {
   }
 
   el('network-foot').innerHTML = lines
-    .map((line) => `<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">${line}</div>`)
+    .map((line) => `<div class="foot-line">${line}</div>`)
     .join('');
 }
 
@@ -1505,15 +1767,38 @@ function thinkingNote(thinking) {
 
   const config = thinking.config;
   if (config && config.recorded) {
-    const parts = [];
-    if (config.thinking) parts.push(`thinking: ${escapeHtml(JSON.stringify(config.thinking))}`);
-    if (config.effort) parts.push(`effort: ${escapeHtml(config.effort)}`);
-    if (config.taskBudget) parts.push(`task budget: ${escapeHtml(JSON.stringify(config.taskBudget))}`);
-    lines.push(parts.length ? `Requested with ${parts.join(' · ')}.` : 'The request asked for no thinking configuration.');
+    const parts = describeThinkingConfig(config);
+    lines.push(parts.length ? `Requested with ${parts.join(', ')}.` : 'The request asked for no thinking configuration.');
   } else {
     lines.push('This capture predates recording the thinking and effort parameters, so what was requested is unknown.');
   }
   return lines.join(' ');
+}
+
+/* `{"type":"enabled","budget_tokens":31999}` is the wire format, not an answer
+   to "how was this turn told to think". */
+function describeThinkingConfig(config) {
+  const parts = [];
+  const t = config.thinking;
+  if (t && typeof t === 'object') {
+    if (t.type === 'adaptive') parts.push('<b class="font-semibold">adaptive thinking</b> (the model decides how much)');
+    else if (t.type === 'disabled') parts.push('<b class="font-semibold">thinking off</b>');
+    else if (t.type === 'enabled') {
+      parts.push(
+        t.budget_tokens
+          ? `<b class="font-semibold">thinking on</b>, budget ${compactNum(t.budget_tokens)} tokens`
+          : '<b class="font-semibold">thinking on</b>'
+      );
+    } else if (t.type) parts.push(`thinking ${escapeHtml(String(t.type))}`);
+    if (t.display) parts.push(`reasoning display “${escapeHtml(String(t.display))}”`);
+  }
+  if (config.effort) parts.push(`<b class="font-semibold">${escapeHtml(config.effort)}</b> effort`);
+  const budget = config.taskBudget;
+  if (budget && typeof budget === 'object') {
+    const amount = budget.total ?? budget.tokens ?? budget.budget_tokens ?? null;
+    parts.push(amount != null ? `a task budget of ${compactNum(Number(amount))} tokens` : 'a task budget');
+  }
+  return parts;
 }
 
 /* Signatures are the part that keeps costing after the turn ends: every thinking
@@ -1541,7 +1826,7 @@ function renderThinkingFoot(thinking) {
   }
 
   el('thinking-foot').innerHTML = lines
-    .map((line) => `<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">${line}</div>`)
+    .map((line) => `<div class="foot-line">${line}</div>`)
     .join('');
 }
 
@@ -1617,7 +1902,7 @@ function renderTrajectory() {
   foot.innerHTML = `
     <div class="flex flex-col gap-3">
       ${lines
-        .map((line) => `<div class="font-mono text-[12.5px] leading-relaxed text-ink/75 dark:text-ink-dk/75">${line}</div>`)
+        .map((line) => `<div class="foot-line">${line}</div>`)
         .join('')}
       ${chips ? `<div class="flex flex-wrap gap-2">${chips}</div>` : ''}
     </div>`;
@@ -1716,12 +2001,10 @@ function renderCalls() {
   const versions = [...new Set(state.turns.map((t) => callOf(t) && callOf(t).ccVersion).filter(Boolean))];
 
   el('calls-foot').innerHTML = `
-    <div class="flex flex-wrap items-baseline gap-x-7 gap-y-2 font-mono text-[11.5px] text-dim dark:text-dim-dk">
-      <span>${bgCalls} of ${totalCalls} calls run beside the conversation${
+      <div class="foot-line">${bgCalls} of ${totalCalls} calls run beside the conversation${
         totalCost > 0 ? `, costing ${money(bgCost)} (${Math.round((bgCost / totalCost) * 100)}%)` : ''
-      }</span>
-      ${versions.length ? `<span>claude-cli ${versions.map(escapeHtml).join(', ')}</span>` : ''}
-    </div>`;
+      }</div>
+      ${versions.length ? `<div class="foot-line">Claude Code ${versions.map(escapeHtml).join(', ')}</div>` : ''}`;
 }
 
 /* ----------------------------------------------------------------- cache */
@@ -1826,7 +2109,7 @@ function renderCacheCost(c) {
   const cost = c.cost;
   const cells = [
     ['this turn', cost ? money(cost.actual) : '—', null],
-    ['if nothing cached', cost ? money(cost.withoutCache) : '—', 'every cached token re-sent at full input price'],
+    ['if nothing cached', cost ? money(cost.withoutCache) : '—', 'cached tokens billed as fresh input'],
     ['saved', cost ? `${Math.round(cost.savedPct * 100)}%` : '—', cost ? money(cost.saved) : null],
     ['written / read', `${compactNum(c.usage.write)} / ${compactNum(c.usage.read)}`, c.usage.write1h ? `${compactNum(c.usage.write1h)} at 1h TTL` : null],
   ];
@@ -1860,11 +2143,161 @@ function renderCacheSession() {
     .join(' · ');
 
   el('cache-session').innerHTML = `
-    <div class="flex flex-wrap items-baseline gap-x-7 gap-y-2 font-mono text-[11.5px] text-dim dark:text-dim-dk">
-      <span>session ${counts || '—'}</span>
-      <span>${money(actual)} spent, ${money(uncached)} without cache</span>
-      ${rewritten ? `<span>≈${compactNum(rewritten)} tokens rewritten after a prefix change</span>` : ''}
+      <div class="foot-line">session: ${counts || '—'}</div>
+      <div class="foot-line">${money(actual)} spent, ${money(uncached)} without cache${
+        uncached > actual ? ` — the cache saved ${Math.round((1 - actual / uncached) * 100)}%` : ''
+      }</div>
+      ${rewritten ? `<div class="foot-line">≈${compactNum(rewritten)} tokens rewritten after a prefix change</div>` : ''}`;
+}
+
+/* ------------------------------------------------------ session at a glance */
+
+/* Cost gets champagne so it never reads as the brass cache-read series. */
+const COST_COLOR = () => (DARK ? '#F0DDB0' : '#7A5A14');
+
+function kpiTile({ label, color, value, fmt, key, display, sub, spark }) {
+  const counted = Number.isFinite(value);
+  return `
+    <div class="kpi" style="--kpi:${color}">
+      <div class="kpi-label"><span class="dot"></span><span class="label-eyebrow truncate">${escapeHtml(label)}</span></div>
+      <div class="kpi-value num ${counted || display ? '' : 'is-empty'}" ${
+        counted ? `data-count="${value}" data-fmt="${fmt}" data-key="${key}"` : ''
+      }>${display != null ? escapeHtml(display) : counted ? escapeHtml(FORMATS[fmt](value)) : '—'}</div>
+      <div class="kpi-sub" title="${escapeHtml(sub || '')}">${escapeHtml(sub || '')}</div>
+      ${spark || '<div class="h-4"></div>'}
     </div>`;
+}
+
+/* Five vital signs of the whole session — independent of which turn is
+   selected, so they stay put while you click through the ribbon. */
+function renderKpis() {
+  const root = el('kpis');
+  if (!root) return;
+  const turns = state.turns;
+  const main = mainChain().map((p) => p.turn);
+  const tiles = [];
+
+  /* Cost — at API list price. Subscription traffic is not billed per token,
+     so this is what the same work would cost on an API key. */
+  const priced = turns.filter((t) => t.cache && t.cache.cost);
+  if (priced.length) {
+    const spent = priced.reduce((sum, t) => sum + t.cache.cost.actual, 0);
+    const without = priced.reduce((sum, t) => sum + t.cache.cost.withoutCache, 0);
+    let running = 0;
+    const cumulative = turns.map((t) => (running += t.cache && t.cache.cost ? t.cache.cost.actual : 0));
+    const subscription = turns.some((t) => t.client && t.client.authType === 'oauth');
+    tiles.push({
+      label: subscription ? 'Cost at API price' : 'Session cost',
+      color: COST_COLOR(),
+      value: spent,
+      fmt: 'money',
+      key: 'spend',
+      sub: without > spent ? `cache saved ${money(without - spent)} (${Math.round((1 - spent / without) * 100)}%)` : 'no cache savings yet',
+      spark: sparkline(cumulative, COST_COLOR()),
+    });
+  }
+
+  /* Context — where the conversation's window stands now, and its slope. */
+  if (main.length) {
+    const last = main[main.length - 1];
+    const used = contextTokens(last);
+    const limit = contextLimit(last);
+    const window = main.slice(-12);
+    const perTurn =
+      window.length > 1 ? (contextTokens(window[window.length - 1]) - contextTokens(window[0])) / (window.length - 1) : 0;
+    tiles.push({
+      label: 'Context now',
+      color: THEME.ember,
+      value: (used / limit) * 100,
+      fmt: 'pct',
+      key: 'ctx',
+      sub: `${compactNum(used)} of ${compactNum(limit)}${perTurn > 0 ? ` · +${compactNum(Math.round(perTurn))}/turn` : ''}`,
+      spark: sparkline(main.map(contextTokens), THEME.ember),
+    });
+  }
+
+  /* Cache — the share of everything read that came out of the cache. */
+  const totals = turns.reduce(
+    (acc, t) => {
+      const u = usageOf(t);
+      acc.read += Number(u.cache_read_input_tokens || 0);
+      acc.all += billedTokens(t);
+      return acc;
+    },
+    { read: 0, all: 0 }
+  );
+  if (totals.all) {
+    const analysed = turns.filter((t) => t.cache);
+    const hits = analysed.filter((t) => t.cache.verdict === 'hit' || t.cache.verdict === 'partial').length;
+    tiles.push({
+      label: 'Read from cache',
+      color: SERIES[2].color,
+      value: (totals.read / totals.all) * 100,
+      fmt: 'pct',
+      key: 'cache',
+      sub: analysed.length ? `${hits} of ${analysed.length} turns reused the prefix` : `${compactNum(totals.read)} tokens`,
+      spark: sparkline(
+        main.map((t) => {
+          const all = billedTokens(t);
+          return all ? Number(usageOf(t).cache_read_input_tokens || 0) / all : 0;
+        }),
+        SERIES[2].color
+      ),
+    });
+  }
+
+  /* Latency — the typical wait before the first token. */
+  const nets = turns.map((t) => t.network).filter((n) => n && n.recorded);
+  const medTtfb = median(nets.map((n) => n.ttfbMs));
+  if (medTtfb != null) {
+    const rate = median(nets.map((n) => n.tokensPerSecond).filter(Boolean));
+    const slowest = Math.max(...nets.map((n) => n.ttfbMs || 0));
+    tiles.push({
+      label: 'Median first byte',
+      color: SERIES[3].color,
+      value: medTtfb,
+      fmt: 'ms',
+      key: 'ttfb',
+      sub: [rate ? `${rate.toFixed(0)} tok/s` : null, `slowest ${ms(slowest)}`].filter(Boolean).join(' · '),
+      spark: sparkline(nets.map((n) => n.ttfbMs || 0), SERIES[3].color),
+    });
+  }
+
+  /* Plan — the binding subscription window as of the newest turn. */
+  const withLimits = turns.filter((t) => t.network && t.network.rateLimits && t.network.rateLimits.some((r) => r.used != null));
+  if (withLimits.length) {
+    const latest = withLimits[withLimits.length - 1].network.rateLimits.filter((r) => r.used != null);
+    const row = latest.find((r) => r.binding) || latest.reduce((a, b) => (b.used > a.used ? b : a));
+    const trend = withLimits.map((t) => {
+      const match = t.network.rateLimits.find((r) => r.resource === row.resource);
+      return match && match.used != null ? match.used : 0;
+    });
+    const tone = row.used >= 0.9 ? THEME.danger : row.used >= 0.7 ? THEME.warn : THEME.signal;
+    tiles.push({
+      label: row.label,
+      color: tone,
+      value: row.used * 100,
+      fmt: 'pct0',
+      key: `plan-${row.resource}`,
+      sub: [row.binding ? 'binding limit' : 'most used', untilText(row.resetAt)].filter(Boolean).join(' · '),
+      spark: sparkline(trend, tone),
+    });
+  } else {
+    const side = turns.length - main.length;
+    tiles.push({
+      label: 'API calls',
+      color: THEME.accent,
+      value: turns.length,
+      fmt: 'compact',
+      key: 'calls',
+      sub: `${main.length} conversation · ${side} side`,
+      spark: '',
+    });
+  }
+
+  root.innerHTML = tiles.map(kpiTile).join('');
+  el('kpi-wrap').hidden = !tiles.length;
+  animateCounts(root, 'kpi');
 }
 
 /* ---------------------------------------------------------- history chart */
@@ -1890,25 +2323,79 @@ function renderHistoryChart(points) {
 
   const turns = points.map((p) => p.turn);
   const labels = points.map((p) => `#${p.index + 1}`);
+  /* Each series fades from its colour into nothing, so four overlapping areas
+     stay legible instead of muddying into one brown band. */
+  const fade = (color) => (ctx) => {
+    const area = ctx.chart.chartArea;
+    if (!area) return color + '22';
+    const g = ctx.chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
+    g.addColorStop(0, color + (DARK ? '55' : '33'));
+    g.addColorStop(1, color + '00');
+    return g;
+  };
+  const selected = points.findIndex((p) => p.index === state.turnIndex);
   const datasets = SERIES.map((s) => ({
     label: s.label,
     data: turns.map((t) => Number(usageOf(t)[s.key] || 0)),
     borderColor: s.color,
-    backgroundColor: s.color + (DARK ? '2b' : '22'),
+    backgroundColor: fade(s.color),
     pointBackgroundColor: s.color,
     pointBorderColor: THEME.panel,
     pointBorderWidth: 2,
-    pointRadius: turns.length === 1 ? 3.5 : 0,
-    pointHoverRadius: 4,
+    pointRadius: (ctx) => (turns.length === 1 || ctx.dataIndex === selected ? 3.5 : 0),
+    pointHoverRadius: 5,
     borderWidth: 1.75,
     tension: 0.35,
     fill: true,
   }));
 
+  /* Lines drawn as light in the dark theme, and a vertical rule at the turn
+     the rest of the page is describing. */
+  const glow = {
+    id: 'glow',
+    beforeDatasetDraw(chart, args) {
+      const ctx = chart.ctx;
+      ctx.save();
+      ctx.shadowColor = args.meta.dataset.options.borderColor;
+      ctx.shadowBlur = DARK ? 12 : 0;
+    },
+    afterDatasetDraw(chart) {
+      chart.ctx.restore();
+    },
+  };
+  const marker = {
+    id: 'marker',
+    afterDatasetsDraw(chart) {
+      const active = chart.tooltip && chart.tooltip.getActiveElements && chart.tooltip.getActiveElements();
+      const index = active && active.length ? active[0].index : selected;
+      if (index < 0) return;
+      const meta = chart.getDatasetMeta(0);
+      const point = meta && meta.data[index];
+      if (!point) return;
+      const { ctx, chartArea } = chart;
+      ctx.save();
+      const g = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+      g.addColorStop(0, THEME.accent + '00');
+      g.addColorStop(0.5, THEME.accent + (active && active.length ? 'aa' : '77'));
+      g.addColorStop(1, THEME.accent + '00');
+      ctx.strokeStyle = g;
+      ctx.lineWidth = 1;
+      ctx.setLineDash(active && active.length ? [] : [3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(point.x, chartArea.top);
+      ctx.lineTo(point.x, chartArea.bottom);
+      ctx.stroke();
+      ctx.restore();
+    },
+  };
+
   historyChart = new Chart(canvas, {
     type: 'line',
     data: { labels, datasets },
+    plugins: [glow, marker],
     options: {
+      animation: { duration: 700, easing: 'easeOutQuart' },
+      layout: { padding: { left: 4, right: 8, top: 6 } },
       responsive: true,
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
@@ -1931,12 +2418,12 @@ function renderHistoryChart(points) {
           },
         },
         tooltip: {
-          backgroundColor: THEME.panel,
-          titleColor: THEME.dim,
+          backgroundColor: DARK ? 'rgba(10,11,28,0.94)' : 'rgba(255,254,251,0.97)',
+          titleColor: THEME.accent,
           bodyColor: THEME.ink,
-          borderColor: THEME.edge,
+          borderColor: THEME.accent + '55',
           borderWidth: 1,
-          padding: 11,
+          padding: 12,
           cornerRadius: 9,
           displayColors: true,
           usePointStyle: true,
@@ -1956,7 +2443,7 @@ function renderHistoryChart(points) {
         },
         y: {
           beginAtZero: true,
-          grid: { color: THEME.edge, drawTicks: false },
+          grid: { color: THEME.grid, drawTicks: false },
           border: { display: false },
           ticks: { color: THEME.dim, font: { family: MONO, size: 11.5 }, padding: 10, callback: (v) => compactNum(v) },
         },
@@ -2067,7 +2554,7 @@ function renderBreakdown(turn) {
   filterWrap.appendChild(filterInput);
 
   const rowsEl = document.createElement('div');
-  rowsEl.className = 'flex flex-col gap-2 max-h-[420px] overflow-y-auto pr-2';
+  rowsEl.className = 'flex flex-col gap-2 max-h-[420px] overflow-y-auto scroll-pad';
 
   function colorFor(label) {
     if (label === 'system prompt') return GROUP_COLORS['System prompt'];
@@ -2396,8 +2883,14 @@ function isDrawerOpen() {
   return !el('drawer').hidden;
 }
 
-el('drawer-close').onclick = closeDrawer;
-el('drawer-backdrop').onclick = closeDrawer;
+/* Closing by hand is the moment a held-back live turn can be shown. */
+function closeDrawerByUser() {
+  closeDrawer();
+  catchUp();
+}
+
+el('drawer-close').onclick = closeDrawerByUser;
+el('drawer-backdrop').onclick = closeDrawerByUser;
 
 /* ----------------------------------------------------------------- json */
 
@@ -2466,7 +2959,7 @@ function collapsible(summaryText, entries, open) {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && isDrawerOpen()) {
-    closeDrawer();
+    closeDrawerByUser();
     return;
   }
   if (e.target instanceof HTMLInputElement || isDrawerOpen()) return;
@@ -2476,32 +2969,22 @@ document.addEventListener('keydown', (e) => {
 
 /* ------------------------------------------------------ inspection guard */
 
-/* `state.pinned` used to flip on only when the user picked an older turn —
-   so a live turn arriving while they were merely scrolled down or mid-way
-   through expanding a card on the *latest* turn still counted as "not
-   pinned" and triggered the full renderDetail() in the SSE handler below,
-   wiping scroll position, open panels and the drawer out from under them.
-   Anything that looks like "the user is looking at this" — scrolling away
-   from the top, or interacting with a card or the drawer — now pins the
-   view exactly like navigating to an older turn does. Only the explicit
-   "follow" control (or picking the newest turn directly) lets go again. */
-function pinFromInspection() {
-  if (state.pinned || !state.turns.length) return;
-  state.pinned = true;
-  renderRibbon();
+/* Only an explicit choice pins: picking an older turn in the ribbon, the
+   chart or the arrows. Clicking around the newest turn does not — the view
+   keeps following, and a live turn re-renders it in place with the scroll
+   position kept. The two things a re-render would genuinely destroy are an
+   open inspector and text being typed; while either is in progress the new
+   turn is held back, and taken up as soon as the inspector closes. */
+function isBusy() {
+  const active = document.activeElement;
+  return isDrawerOpen() || (active instanceof HTMLInputElement && el('detail').contains(active));
 }
 
-window.addEventListener(
-  'scroll',
-  () => {
-    if (window.scrollY > 32) pinFromInspection();
-  },
-  { passive: true },
-);
-
-for (const target of [el('detail'), el('drawer')]) {
-  target.addEventListener('click', pinFromInspection, true);
-  target.addEventListener('input', pinFromInspection, true);
+function catchUp() {
+  if (!state.followPending || state.pinned) return;
+  state.followPending = false;
+  state.turnIndex = state.turns.length - 1;
+  renderDetail();
 }
 
 /* ------------------------------------------------------------------- SSE */
@@ -2527,11 +3010,18 @@ function connectLive() {
     }
     session.turnCount += 1;
     session.lastActiveAt = turn.timestamp;
+    if (turn.call && turn.call.id === 'title') {
+      const title = titleFromResponse(turn.response);
+      if (title) session.title = title;
+    }
 
     if (turn.sessionId === state.sessionId) {
       state.turns.push(turn);
       scheduleToolRefresh(turn.sessionId);
       if (state.pinned) {
+        renderLiveTail();
+      } else if (isBusy()) {
+        state.followPending = true;
         renderLiveTail();
       } else {
         state.turnIndex = state.turns.length - 1;
@@ -2541,6 +3031,25 @@ function connectLive() {
     renderSessionList();
     refreshTurnCount();
   };
+}
+
+/* Mirrors the server's reading of Claude Code's title call, for sessions that
+   get named while the page is open. */
+function titleFromResponse(response) {
+  const text = ((response && response.content) || [])
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('')
+    .trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    if (parsed && typeof parsed.title === 'string' && parsed.title.trim()) return parsed.title.trim();
+  } catch {
+    /* not JSON */
+  }
+  const line = text.split('\n')[0].trim();
+  return line && line.length <= 120 ? line : null;
 }
 
 async function refreshTurnCount() {

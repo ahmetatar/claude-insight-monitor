@@ -17,6 +17,9 @@
   })();
 </script>
 
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
   tailwind.config = {
@@ -24,18 +27,18 @@
     theme: {
       extend: {
         colors: {
-          ground:  { DEFAULT: '#F4F4F7', dk: '#08090C' },
-          panel:   { DEFAULT: '#FFFFFF', dk: '#101216' },
-          sunken:  { DEFAULT: '#EEEEF2', dk: '#0C0D11' },
-          edge:    { DEFAULT: '#E2E2EA', dk: '#363C48' },
-          ink:     { DEFAULT: '#14151A', dk: '#EFEEF4' },
-          dim:     { DEFAULT: '#6A6E7E', dk: '#A0A6BA' },
-          accent:  { DEFAULT: '#C4562F', dk: '#E8825C' },
-          signal:  { DEFAULT: '#2F7F76', dk: '#4FC0AE' },
+          ground:  { DEFAULT: '#F4F2EE', dk: '#08091A' },
+          panel:   { DEFAULT: '#FFFEFB', dk: '#0E1024' },
+          sunken:  { DEFAULT: '#ECE9E4', dk: '#0A0B1F' },
+          edge:    { DEFAULT: '#DCD8E2', dk: '#23274B' },
+          ink:     { DEFAULT: '#15162B', dk: '#EEEAF2' },
+          dim:     { DEFAULT: '#5C5E78', dk: '#A3A5C2' },
+          accent:  { DEFAULT: '#9A7424', dk: '#E3C07A' },
+          signal:  { DEFAULT: '#2F64C8', dk: '#7FB8FF' },
         },
         fontFamily: {
-          sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'system-ui', 'sans-serif'],
-          mono: ['ui-monospace', '"SF Mono"', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
+          sans: ['"Space Grotesk"', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'system-ui', 'sans-serif'],
+          mono: ['"JetBrains Mono"', 'ui-monospace', '"SF Mono"', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
         },
       },
     },
@@ -153,6 +156,7 @@
     </symbol>
   </svg>
 
+  <div class="grid-bg" aria-hidden="true"></div>
   <div class="aurora" aria-hidden="true"></div>
 
   <!-- ─────────────────────────────────────── theme, top right, always -->
@@ -174,9 +178,12 @@
       <div class="px-6 pt-7 pb-6">
         <div class="flex items-center gap-2.5">
           <span class="mark"></span>
-          <h1 class="text-[15px] font-semibold tracking-tight leading-none">Claude&nbsp;Insight&nbsp;Monitor</h1>
+          <div class="min-w-0">
+            <h1 class="brand-title text-[16px] font-semibold leading-none">Claude&nbsp;Insight&nbsp;Monitor</h1>
+            <div class="mt-1.5 label-eyebrow !text-[9.5px] !tracking-[0.24em]">telemetry console</div>
+          </div>
         </div>
-        <p class="mt-2.5 text-[11.5px] leading-relaxed text-dim dark:text-dim-dk max-w-[26ch]">
+        <p class="mt-4 text-[12px] leading-relaxed text-dim dark:text-dim-dk max-w-[30ch]">
           Every byte Claude Code sends, in the open.
         </p>
       </div>
@@ -252,9 +259,9 @@
        <div class="mx-auto w-full max-w-[1680px]">
         <div class="flex items-end justify-between gap-6 mb-3 pr-[136px]">
           <div class="min-w-0">
-            <div class="label-eyebrow">Turns</div>
+            <div id="ribbon-session" class="text-[12.5px] font-medium text-dim dark:text-dim-dk truncate max-w-[70ch]">Turns</div>
             <div class="mt-1.5 flex items-baseline gap-2.5 min-w-0">
-              <span id="ribbon-title" class="text-[15px] font-semibold tracking-tight tabular-nums"></span>
+              <span id="ribbon-title" class="text-[17px] font-semibold tracking-tight tabular-nums"></span>
               <span id="ribbon-meta" class="font-mono text-[11.5px] text-dim dark:text-dim-dk truncate"></span>
             </div>
           </div>
@@ -282,6 +289,15 @@
       <div class="mx-auto w-full max-w-[1680px] px-6 sm:px-10 py-10 pb-20">
        <div class="dash">
 
+        <!-- session at a glance --------------------------------------- -->
+        <section class="col-12 min-w-0" id="kpi-wrap">
+          <div class="flex items-center gap-3 mb-3">
+            <span class="label-eyebrow">Session at a glance</span>
+            <span class="grow h-px" style="background:linear-gradient(90deg,var(--edge),transparent)"></span>
+          </div>
+          <div id="kpis" class="kpis"></div>
+        </section>
+
         <!-- hero: gauge + numbers ------------------------------------- -->
         <section class="card col-12" id="context-card">
           <div class="card-head">
@@ -297,10 +313,13 @@
           <div class="card-body">
             <div class="hero">
               <div class="gauge-slot">
-                <svg id="gauge" viewBox="0 0 160 160" class="w-[188px] h-[188px] -rotate-90"></svg>
+                <div class="gauge-orbit" aria-hidden="true"></div>
+                <div class="gauge-orbit two" aria-hidden="true"></div>
+                <svg id="gauge" viewBox="0 0 200 200" class="-rotate-90"></svg>
                 <div class="gauge-center">
-                  <div id="gauge-pct" class="text-[34px] font-semibold tracking-[-0.04em] tabular-nums leading-none"></div>
-                  <div id="gauge-cap" class="mt-1.5 font-mono text-[11.5px] uppercase tracking-[0.12em] text-dim dark:text-dim-dk"></div>
+                  <div class="label-eyebrow !text-[9.5px] !tracking-[0.22em] mb-2">context</div>
+                  <div id="gauge-pct" class="num text-[42px] font-semibold tracking-[-0.045em] leading-none"></div>
+                  <div id="gauge-cap" class="mt-2 font-mono text-[10.5px] uppercase tracking-[0.12em] text-dim dark:text-dim-dk"></div>
                 </div>
               </div>
 
@@ -343,9 +362,12 @@
             </div>
           </div>
           <div class="card-body flex flex-col gap-8">
-            <dl id="network-stats" class="cells divide-cells"></dl>
+            <dl id="network-stats" class="cells cells-roomy divide-cells"></dl>
             <div class="min-w-0" id="network-limits-wrap">
-              <div class="label-eyebrow mb-4">Rate limit budget</div>
+              <div class="flex items-baseline gap-3 mb-1">
+                <span class="label-eyebrow">Plan usage</span>
+                <span id="network-limits-note" class="font-mono text-[11px] text-dim dark:text-dim-dk"></span>
+              </div>
               <div id="network-limits" class="flex flex-col"></div>
             </div>
           </div>
@@ -471,7 +493,7 @@
             </div>
           </div>
           <div class="card-body flex flex-col min-h-0">
-            <div id="tools-rows" class="flex flex-col grow min-h-0 max-h-[60vh] overflow-y-auto justify-between"></div>
+            <div id="tools-rows" class="flex flex-col grow min-h-0 max-h-[60vh] overflow-y-auto justify-between scroll-pad"></div>
           </div>
           <div class="card-foot" id="tools-foot"></div>
         </section>

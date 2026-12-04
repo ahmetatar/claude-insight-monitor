@@ -19,7 +19,7 @@ const credentials = require('./credentials');
 const { measureTurn } = require('./token-count');
 const { diffTurns } = require('./turn-diff');
 const { replayTurn } = require('./replay');
-const { classify } = require('./call-kinds');
+const { classify, sessionTitle } = require('./call-kinds');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
@@ -160,7 +160,11 @@ function createServer() {
       }
 
       if (req.method === 'GET' && req.url === '/api/sessions') {
-        sendJson(res, 200, store.listSessions());
+        sendJson(
+          res,
+          200,
+          store.listSessions().map((s) => ({ ...s, title: sessionTitle(store.getTurns(s.sessionId)) }))
+        );
         return;
       }
 
