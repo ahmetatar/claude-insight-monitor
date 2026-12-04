@@ -159,9 +159,10 @@
   <div class="grid-bg" aria-hidden="true"></div>
   <div class="aurora" aria-hidden="true"></div>
 
-  <!-- ─────────────────────────────────────── theme, top right, always -->
-  <div class="theme-dock">
-    <div class="theme-switch" role="group" aria-label="Colour theme">
+  <!-- ──────── theme: floats top right until a session is open, then it
+       moves into the ribbon header and sits directly above the turn controls -->
+  <div id="theme-dock" class="theme-dock">
+    <div id="theme-switch" class="theme-switch" role="group" aria-label="Colour theme">
       <button id="theme-light" type="button" class="theme-opt" aria-pressed="false" title="Light mode">
         <svg class="ico ico-xs"><use href="#i-sun" /></svg><span>Light</span>
       </button>
@@ -257,7 +258,7 @@
       <!-- turn ribbon ------------------------------------------------- -->
       <div class="ribbon-wrap sticky top-0 z-20 px-6 sm:px-10 pt-6 pb-4 border-b border-edge dark:border-edge-dk">
        <div class="mx-auto w-full max-w-[1680px]">
-        <div class="flex items-end justify-between gap-6 mb-3 pr-[136px]">
+        <div class="flex items-end justify-between gap-6 mb-3">
           <div class="min-w-0">
             <div id="ribbon-session" class="text-[12.5px] font-medium text-dim dark:text-dim-dk truncate max-w-[70ch]">Turns</div>
             <div class="mt-1.5 flex items-baseline gap-2.5 min-w-0">
@@ -265,7 +266,9 @@
               <span id="ribbon-meta" class="font-mono text-[11.5px] text-dim dark:text-dim-dk truncate"></span>
             </div>
           </div>
-          <div class="flex items-center gap-1.5 shrink-0">
+          <div class="flex flex-col items-end gap-2.5 shrink-0">
+          <div id="theme-slot"></div>
+          <div class="flex items-center gap-1.5">
             <button id="cards-toggle-all" type="button" class="ghost-btn with-ico" title="Collapse every card">
               <svg class="ico ico-xs"><use href="#i-collapse" /></svg><span>Collapse all</span>
             </button>
@@ -280,6 +283,7 @@
             <button id="turn-next" type="button" class="nav-btn" title="Next turn" aria-label="Next turn">
               <svg class="ico"><use href="#i-arrow-right" /></svg>
             </button>
+          </div>
           </div>
         </div>
         <div id="ribbon" class="ribbon"></div>

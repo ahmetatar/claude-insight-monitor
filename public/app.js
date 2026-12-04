@@ -488,6 +488,9 @@ function renderDetail() {
   /* The rebuild briefly empties the page; without this the browser clamps
      the scroll to the top and a live turn yanks the reader away. */
   const scrollY = window.scrollY;
+  /* The theme switch lives in the ribbon while a session is open; park it
+     back in its dock before the ribbon is torn down, or it goes with it. */
+  el('theme-dock').appendChild(el('theme-switch'));
   state.followPending = false;
   container.style.minHeight = `${container.offsetHeight}px`;
   container.innerHTML = '';
@@ -506,6 +509,7 @@ function renderDetail() {
   }
 
   container.appendChild(el('tpl-detail').content.cloneNode(true));
+  el('theme-slot').appendChild(el('theme-switch'));
   container.classList.toggle('intro', state.intro);
   state.intro = false;
 
