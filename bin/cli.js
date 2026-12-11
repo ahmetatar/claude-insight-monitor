@@ -22,6 +22,9 @@ const PID_FILE = path.join(RUNTIME_DIR, 'proxy.pid');
 const LOG_FILE = path.join(RUNTIME_DIR, 'proxy.log');
 const CLIENTS_DIR = path.join(RUNTIME_DIR, 'clients');
 const RUN_SCRIPT = path.join(__dirname, '..', 'src', 'run.js');
+const BRIDGE_SCRIPT = path.join(__dirname, '..', 'src', 'statusline-bridge.js');
+// Per cmon process: two windows in different projects can have different status lines.
+const BRIDGE_SETTINGS = path.join(RUNTIME_DIR, `statusline-settings-${process.pid}.json`);
 
 const ENV_VAR = 'ANTHROPIC_BASE_URL';
 const FIRST_PORT = 8787;
@@ -143,6 +146,51 @@ function otherLiveClients() {
   return count;
 }
 
+function readSettings(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The statusLine Claude Code would use without cmon: local over project over user settings. */
+function ownStatusLine(cwd) {
+  const files = [
+    path.join(cwd, '.claude', 'settings.local.json'),
+    path.join(cwd, '.claude', 'settings.json'),
+    path.join(os.homedir(), '.claude', 'settings.json'),
+  ];
+  for (const file of files) {
+    const settings = readSettings(file);
+    if (settings && settings.statusLine) return settings.statusLine;
+  }
+  return null;
+}
+
+/*
+ * Claude Code tells only the status line how large a window it applies to the
+ * session. The claude cmon launches gets cmon's status line through --settings,
+ * which reports that size and then runs your own status line command, so the
+ * terminal looks the same. ~/.claude/settings.json is not touched. Returns the
+ * extra claude args and env, or null when you pass --settings yourself.
+ */
+function statusLineBridge(args, url) {
+  if (args.some((a) => a === '--settings' || a.startsWith('--settings='))) return null;
+  const own = ownStatusLine(process.cwd());
+  const inner = own && own.type === 'command' && typeof own.command === 'string' ? own.command : '';
+  const statusLine = {
+    ...(own || {}),
+    type: 'command',
+    command: `"${process.execPath}" "${BRIDGE_SCRIPT}"`,
+  };
+  fs.writeFileSync(BRIDGE_SETTINGS, JSON.stringify({ statusLine }, null, 2) + '\n');
+  return {
+    args: ['--settings', BRIDGE_SETTINGS],
+    env: { CMON_URL: url, CMON_STATUSLINE_INNER: inner },
+  };
+}
+
 async function main() {
   process.stdout.on('error', (err) => {
     if (err.code !== 'EPIPE') throw err;
@@ -166,11 +214,17 @@ async function main() {
     console.log(`  ! ~/.claude/settings.json sets ${ENV_VAR}=${foreign}.`);
     console.log('    If Claude Code applies it over the environment, this session bypasses the proxy.');
   }
+  const claudeArgs = process.argv.slice(2);
+  const bridge = statusLineBridge(claudeArgs, url);
+  if (!bridge) {
+    console.log('  ! You pass --settings, so cmon leaves the status line alone and');
+    console.log('    cannot learn the context window: the UI shows tokens without a %.');
+  }
   console.log('');
 
-  const child = spawn('claude', process.argv.slice(2), {
+  const child = spawn('claude', bridge ? [...bridge.args, ...claudeArgs] : claudeArgs, {
     stdio: 'inherit',
-    env: { ...process.env, [ENV_VAR]: url },
+    env: { ...process.env, ...(bridge ? bridge.env : {}), [ENV_VAR]: url },
     shell: process.platform === 'win32',
   });
 
@@ -179,6 +233,7 @@ async function main() {
     if (done) return;
     done = true;
     unregisterClient();
+    fs.rmSync(BRIDGE_SETTINGS, { force: true });
 
     console.log('');
     if (otherLiveClients() > 0) {

@@ -106,10 +106,15 @@ function handleSse(req, res) {
   const onTurn = (turn) => {
     res.write(`data: ${JSON.stringify(turn)}\n\n`);
   };
+  const onWindow = (update) => {
+    res.write(`event: window\ndata: ${JSON.stringify(update)}\n\n`);
+  };
   bus.on('turn', onTurn);
+  bus.on('window', onWindow);
 
   req.on('close', () => {
     bus.off('turn', onTurn);
+    bus.off('window', onWindow);
   });
 }
 
@@ -170,6 +175,22 @@ function createServer() {
 
       if (req.method === 'GET' && req.url === '/api/events') {
         handleSse(req, res);
+        return;
+      }
+
+      /* From the status line of a claude cmon launched (src/statusline-bridge.js):
+         the window Claude Code applies, which no request on the wire carries. */
+      if (req.method === 'POST' && req.url === '/api/windows') {
+        const body = await readJson(req).catch(() => null);
+        const windows = body && store.recordWindow(body.sessionId, body.model, body.size);
+        if (windows) bus.emit('window', { sessionId: body.sessionId, windows });
+        sendJson(res, body ? 200 : 400, { changed: Boolean(windows) });
+        return;
+      }
+
+      const windowsMatch = req.method === 'GET' && req.url.match(/^\/api\/sessions\/([^/]+)\/windows$/);
+      if (windowsMatch) {
+        sendJson(res, 200, store.getWindows(decodeURIComponent(windowsMatch[1])));
         return;
       }
 

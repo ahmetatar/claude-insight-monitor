@@ -13,14 +13,28 @@ const RUNTIME_DIR = process.env.CMON_HOME
   ? path.resolve(process.env.CMON_HOME)
   : path.join(os.homedir(), '.cmon');
 const CAPTURES_DIR = path.join(RUNTIME_DIR, 'captures');
+const WINDOWS_DIR = path.join(RUNTIME_DIR, 'windows');
 
 function ensureDirs() {
   fs.mkdirSync(CAPTURES_DIR, { recursive: true });
 }
 
+function safeId(sessionId) {
+  return String(sessionId || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
 function sessionFile(sessionId) {
-  const safe = String(sessionId || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
-  return path.join(CAPTURES_DIR, `${safe}.jsonl`);
+  return path.join(CAPTURES_DIR, `${safeId(sessionId)}.jsonl`);
+}
+
+function windowsFile(sessionId) {
+  return path.join(WINDOWS_DIR, `${safeId(sessionId)}.json`);
+}
+
+/* Claude Code's model id can carry an alias suffix such as "[1m]" that never
+   reaches the wire; captured requests name the bare model. */
+function bareModel(model) {
+  return String(model || '').replace(/\[[^\]]*\]$/, '').trim();
 }
 
 /** In-memory cache: sessionId -> array of turn records (loaded lazily, appended live). */
@@ -81,8 +95,40 @@ function deleteSession(sessionId) {
   const file = sessionFile(sessionId);
   const existed = fs.existsSync(file);
   if (existed) fs.rmSync(file);
+  fs.rmSync(windowsFile(sessionId), { force: true });
   cache.delete(sessionId);
   return existed;
+}
+
+/**
+ * The context window Claude Code applies to a session, per model, as its status
+ * line reported it: { "claude-opus-5-5": 400000 }. Empty for a session that
+ * never reported one (launched without cmon's status line, or captured before
+ * cmon read it); the window is then unknown.
+ */
+function getWindows(sessionId) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(windowsFile(sessionId), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Returns the session's windows when this changed them, null when it did not. */
+function recordWindow(sessionId, model, size) {
+  const key = bareModel(model);
+  const value = Number(size);
+  if (!sessionId || !key || !Number.isFinite(value) || value <= 0) return null;
+  const windows = getWindows(sessionId);
+  if (windows[key] === value) return null;
+  windows[key] = value;
+  fs.mkdirSync(WINDOWS_DIR, { recursive: true });
+  const file = windowsFile(sessionId);
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(windows));
+  fs.renameSync(tmp, file);
+  return windows;
 }
 
 function getTurns(sessionId) {
@@ -102,5 +148,8 @@ module.exports = {
   appendTurn,
   deleteSession,
   getTurns,
+  getWindows,
+  recordWindow,
+  bareModel,
   countAllTurns,
 };

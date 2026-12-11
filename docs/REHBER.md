@@ -19,6 +19,11 @@ claude  ──istek──▶  cmon proxy (127.0.0.1:8787)  ──aynı istek─�
 - `cmon`, `claude`'u kendi alt süreci olarak başlatır ve yalnızca o sürece
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` verir. Böylece o oturumun her API
   isteği önce proxy'ye gelir.
+- Aynı `claude`'a `--settings` ile cmon'un status line'ı verilir. Claude Code
+  oturuma uyguladığı pencere boyutunu yalnızca status line'a söyler. Bu köprü
+  (`src/statusline-bridge.js`) o sayıyı proxy'ye bildirir, sonra senin kendi
+  status line komutunu aynı girdiyle çalıştırır. Terminalde gördüğün değişmez,
+  `~/.claude/settings.json`'a dokunulmaz.
 - Proxy isteği **değiştirmeden** Anthropic'e iletir, cevabı Claude Code'a geri
   verir ve ikisinin bir kopyasını diske yazar. `authorization`, `x-api-key`,
   cookie başlıkları kayda hiç girmez.
@@ -279,9 +284,12 @@ silinmesin diye).
 - **Halka**: seçili turn'de modelin okuduğu toplam girdinin modelin context
   limitine oranı. Renkler: mavi = input, turuncu = cache write, yeşil = cache read.
 - **Ortadaki %**: doluluk. Altında `X of Y ctx`.
-- **Limit**: modele göre belirlenir. Opus/Sonnet 4.6+, Haiku 5.5, Fable ve
-  Mythos için 1M, daha eski modeller için 200K (`context-1m` beta başlığı varsa
-  1M).
+- **Limit**: Claude Code'un bu oturuma uyguladığı pencere. Status line'ın
+  bildirdiği `context_window_size` değeridir, modelin API'deki tavanı değil
+  (1M'lik bir model Claude Code'da daha küçük bir pencereyle çalışabilir).
+  Pencere bildirilmediyse (kendi `--settings`'ini verdiysen ya da oturum cmon
+  status line'ı okumadan önce kaydedildiyse) halka yüzde göstermez, yalnızca token sayısını
+  gösterir.
 - **Token usage this turn**: dört gerçek usage sayısı (§2).
 
 Okuma: Yan çağrıları seçersen halka çok boş görünür. Bu normaldir, onların
@@ -416,7 +424,8 @@ olarak) biner.
   üst üste alan grafiği. Bir noktaya tıklamak o turn'e götürür.
 - Üst satır: `N turns in session · M side calls excluded`.
 - Alt satır 1: `growing ≈X tokens per turn · ≈N turns of headroom below the
-  1M limit`. Son 12 turn'ün eğimine göre doğrusal bir projeksiyondur, ölçüm
+  400K limit` (limit, oturumun bildirilen penceresidir; bildirilmediyse headroom
+  verilmez). Son 12 turn'ün eğimine göre doğrusal bir projeksiyondur, ölçüm
   değildir.
 - Alt satır 2 ve turn çipleri: transkriptin **sona ekleme dışında**
   değiştirildiği turn'ler:

@@ -51,6 +51,8 @@ const state = {
   sessions: [],
   sessionId: null,
   turns: [],
+  /* model -> the context window Claude Code applies to it in this session. */
+  windows: {},
   turnIndex: -1,
   /* True once the user picks a turn other than the newest one: live turns keep
      streaming in, but the selection stays put instead of jumping to the tail. */
@@ -279,20 +281,18 @@ function contextTokens(turn) {
   return CONTEXT_KEYS.reduce((sum, k) => sum + Number(u[k] || 0), 0);
 }
 
-/* The window size follows the model family. Claude Opus 4.6 and later,
-   Sonnet 4.6 and later, Haiku 5.5, and every Fable and Mythos model run 1M by
-   default with no beta header; Haiku 4.5 and the pre-4.6 models are 200K
-   unless the request opts into the context-1m beta. Claude Code's "[1m]"
-   suffix is an internal alias and never reaches the wire, but older captures
-   may carry it in the stored model id. */
-const ONE_M_NATIVE = /^claude-(?:opus-(?:4-[6-9]|[5-9])|sonnet-(?:4-[6-9]|[5-9])|haiku-(?:5-[5-9]|[6-9])|fable-|mythos-)/i;
+/* The window Claude Code applies to the session, as its status line reported
+   it to cmon (src/statusline-bridge.js), per model. Nothing on the wire carries
+   it, and the model's API maximum is not it: Claude Code can run a 1M model in
+   a smaller window. Null when the session never reported one; the UI then shows
+   tokens without a percentage rather than guess. */
+function bareModel(model) {
+  return String(model || '').replace(/\[[^\]]*\]$/, '').trim();
+}
 
 function contextLimit(turn) {
-  const beta = String((turn && turn.request && turn.request.anthropicBeta) || '');
-  if (/context-1m/i.test(beta)) return 1_000_000;
-  const model = String((turn && turn.request && turn.request.model) || '');
-  if (/\[1m\]|-1m\b/i.test(model)) return 1_000_000;
-  return ONE_M_NATIVE.test(model) ? 1_000_000 : 200_000;
+  const size = Number(state.windows[bareModel(turn && turn.request && turn.request.model)]);
+  return Number.isFinite(size) && size > 0 ? size : null;
 }
 
 /* --------------------------------------------------------------- data */
@@ -337,7 +337,12 @@ async function selectSession(sessionId) {
   state.sessionId = sessionId;
   state.tools = null;
   state.topology = null;
-  state.turns = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/turns`);
+  const [turns, windows] = await Promise.all([
+    fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/turns`),
+    fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/windows`).catch(() => ({})),
+  ]);
+  state.turns = turns;
+  state.windows = windows || {};
   loadSessionStats(sessionId).then(() => {
     if (state.sessionId === sessionId) {
       renderTools();
@@ -398,6 +403,7 @@ async function deleteSession(sessionId) {
     } else {
       state.sessionId = null;
       state.turns = [];
+      state.windows = {};
       state.turnIndex = -1;
       state.pinned = false;
       renderDetail();
@@ -738,7 +744,7 @@ function renderGauge(turn) {
     const major = i % 5 === 0;
     const r1 = major ? 90 : 92.5;
     const r2 = 96;
-    const lit = i / 50 < used / limit;
+    const lit = limit ? i / 50 < used / limit : false;
     ticks.appendChild(
       make('line', {
         x1: 100 + r1 * Math.cos(angle),
@@ -760,7 +766,7 @@ function renderGauge(turn) {
   let offset = 0;
   for (const s of CONTEXT_KEYS.map((k) => SERIES.find((x) => x.key === k))) {
     const value = Number(usage[s.key] || 0);
-    if (!value) continue;
+    if (!value || !limit) continue;
     const frac = Math.min(1, value / limit);
     const len = frac * GAUGE_C;
     const arc = make('circle', {
@@ -780,13 +786,14 @@ function renderGauge(turn) {
     offset += len;
   }
 
-  const pct = (used / limit) * 100;
   const pctNode = el('gauge-pct');
-  pctNode.classList.toggle('is-empty', !used);
-  if (used) countUp(pctNode, 'gauge', pct, FORMATS.pct);
+  pctNode.classList.toggle('is-empty', !used || !limit);
+  if (used && limit) countUp(pctNode, 'gauge', (used / limit) * 100, FORMATS.pct);
   else pctNode.textContent = '—';
-  el('gauge-cap').textContent = `${compactNum(used)} / ${compactNum(limit)}`;
-  el('context-sub').textContent = `${turn.request?.model || 'unknown model'} · ${compactNum(limit)} window`;
+  el('gauge-cap').textContent = limit ? `${compactNum(used)} / ${compactNum(limit)}` : `${compactNum(used)} tokens`;
+  el('context-sub').textContent = `${turn.request?.model || 'unknown model'} · ${
+    limit ? `${compactNum(limit)} window` : 'window not reported'
+  }`;
 }
 
 /* ------------------------------------------------------------ stat tiles */
@@ -1858,9 +1865,15 @@ function renderTrajectory() {
     const last = contextTokens(window[window.length - 1].turn);
     const perTurn = (last - first) / (window.length - 1);
     const limit = contextLimit(window[window.length - 1].turn);
-    const headroom = limit - last;
+    const headroom = limit ? limit - last : null;
 
-    if (perTurn > 0) {
+    if (headroom == null) {
+      lines.push(
+        perTurn > 0
+          ? `growing ≈${compactNum(Math.round(perTurn))} tokens per turn · window not reported, so no headroom`
+          : `not growing over the last ${window.length} turns · window not reported, so no headroom`
+      );
+    } else if (perTurn > 0) {
       const turnsLeft = Math.floor(headroom / perTurn);
       lines.push(
         `growing ≈${compactNum(Math.round(perTurn))} tokens per turn · ≈${compactNum(turnsLeft)} turns of headroom below the ${compactNum(limit)} limit`
@@ -2209,13 +2222,14 @@ function renderKpis() {
     const window = main.slice(-12);
     const perTurn =
       window.length > 1 ? (contextTokens(window[window.length - 1]) - contextTokens(window[0])) / (window.length - 1) : 0;
+    const slope = perTurn > 0 ? ` · +${compactNum(Math.round(perTurn))}/turn` : '';
     tiles.push({
       label: 'Context now',
       color: THEME.ember,
-      value: (used / limit) * 100,
-      fmt: 'pct',
+      value: limit ? (used / limit) * 100 : used,
+      fmt: limit ? 'pct' : 'compact',
       key: 'ctx',
-      sub: `${compactNum(used)} of ${compactNum(limit)}${perTurn > 0 ? ` · +${compactNum(Math.round(perTurn))}/turn` : ''}`,
+      sub: limit ? `${compactNum(used)} of ${compactNum(limit)}${slope}` : `tokens · window not reported${slope}`,
       spark: sparkline(main.map(contextTokens), THEME.ember),
     });
   }
@@ -3005,6 +3019,12 @@ function connectLive() {
     el('live-dot').classList.add('bg-dim', 'dark:bg-dim-dk');
     el('live-label').textContent = 'reconnecting';
   };
+  src.addEventListener('window', (evt) => {
+    const update = JSON.parse(evt.data);
+    if (update.sessionId !== state.sessionId) return;
+    state.windows = update.windows || {};
+    if (!isBusy()) renderDetail();
+  });
   src.onmessage = (evt) => {
     const turn = JSON.parse(evt.data);
     let session = state.sessions.find((s) => s.sessionId === turn.sessionId);
