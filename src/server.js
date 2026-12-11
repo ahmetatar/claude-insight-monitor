@@ -182,7 +182,7 @@ function createServer() {
          the window Claude Code applies, which no request on the wire carries. */
       if (req.method === 'POST' && req.url === '/api/windows') {
         const body = await readJson(req).catch(() => null);
-        const windows = body && store.recordWindow(body.sessionId, body.model, body.size);
+        const windows = body && store.recordWindow(body.sessionId, body);
         if (windows) bus.emit('window', { sessionId: body.sessionId, windows });
         sendJson(res, body ? 200 : 400, { changed: Boolean(windows) });
         return;

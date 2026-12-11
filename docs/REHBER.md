@@ -20,9 +20,9 @@ claude  ──istek──▶  cmon proxy (127.0.0.1:8787)  ──aynı istek─�
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` verir. Böylece o oturumun her API
   isteği önce proxy'ye gelir.
 - Aynı `claude`'a `--settings` ile cmon'un status line'ı verilir. Claude Code
-  oturuma uyguladığı pencere boyutunu yalnızca status line'a söyler. Bu köprü
-  (`src/statusline-bridge.js`) o sayıyı proxy'ye bildirir, sonra senin kendi
-  status line komutunu aynı girdiyle çalıştırır. Terminalde gördüğün değişmez,
+  pencere boyutunu ve kendi doluluk yüzdesini yalnızca status line'a söyler. Bu
+  köprü (`src/statusline-bridge.js`) ikisini proxy'ye bildirir, sonra senin
+  kendi status line komutunu aynı girdiyle çalıştırır. Terminalde gördüğün değişmez,
   `~/.claude/settings.json`'a dokunulmaz.
 - Proxy isteği **değiştirmeden** Anthropic'e iletir, cevabı Claude Code'a geri
   verir ve ikisinin bir kopyasını diske yazar. `authorization`, `x-api-key`,
@@ -284,12 +284,16 @@ silinmesin diye).
 - **Halka**: seçili turn'de modelin okuduğu toplam girdinin modelin context
   limitine oranı. Renkler: mavi = input, turuncu = cache write, yeşil = cache read.
 - **Ortadaki %**: doluluk. Altında `X of Y ctx`.
-- **Limit**: Claude Code'un bu oturuma uyguladığı pencere. Status line'ın
-  bildirdiği `context_window_size` değeridir, modelin API'deki tavanı değil
-  (1M'lik bir model Claude Code'da daha küçük bir pencereyle çalışabilir).
-  Pencere bildirilmediyse (kendi `--settings`'ini verdiysen ya da oturum cmon
-  status line'ı okumadan önce kaydedildiyse) halka yüzde göstermez, yalnızca token sayısını
-  gösterir.
+- **Yüzde**: Claude Code'un kendi `used_percentage` değeri, yani status
+  line'daki sayının aynısı. Claude Code bunu tam pencereye değil **auto-compact
+  penceresine** göre ölçer. 1M'lik modellerde bu pencere varsayılan olarak
+  400K'dır, bu yüzden 25K token status line'da %6, 1M'e göre %2,5 eder. Altında
+  token sayısı ve tam pencereye oranı yazar.
+- Claude Code'un yüzde bildirmediği turn'lerde (yan çağrılar, subagent'lar)
+  oran tam pencereye (`context_window_size`) göredir. Hiçbir şey
+  bildirilmediyse (kendi `--settings`'ini verdiysen ya da oturum cmon status
+  line'ı okumadan önce kaydedildiyse) halka yüzde göstermez, yalnızca token
+  sayısını gösterir.
 - **Token usage this turn**: dört gerçek usage sayısı (§2).
 
 Okuma: Yan çağrıları seçersen halka çok boş görünür. Bu normaldir, onların
@@ -424,8 +428,9 @@ olarak) biner.
   üst üste alan grafiği. Bir noktaya tıklamak o turn'e götürür.
 - Üst satır: `N turns in session · M side calls excluded`.
 - Alt satır 1: `growing ≈X tokens per turn · ≈N turns of headroom below the
-  400K limit` (limit, oturumun bildirilen penceresidir; bildirilmediyse headroom
-  verilmez). Son 12 turn'ün eğimine göre doğrusal bir projeksiyondur, ölçüm
+  1M window`. Headroom tam pencereye göredir. Claude Code daha erken compact
+  ettiği için satırın sonunda onun kendi yüzdesi de yazar (`Claude Code: 6% of
+  its auto-compact window`). Pencere bildirilmediyse headroom verilmez. Son 12 turn'ün eğimine göre doğrusal bir projeksiyondur, ölçüm
   değildir.
 - Alt satır 2 ve turn çipleri: transkriptin **sona ekleme dışında**
   değiştirildiği turn'ler:

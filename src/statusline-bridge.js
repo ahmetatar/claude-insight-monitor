@@ -3,11 +3,12 @@
 
 /**
  * The status line command of a claude that cmon launched. Claude Code hands
- * the status line the size of the context window it applies to the session
- * (`context_window.context_window_size`), and nothing on the wire carries that
- * number, so this is the only place cmon can read it. It reports the size to
- * the proxy, then runs your own status line command on the same input, so what
- * you see in the terminal does not change.
+ * the status line the session's context window (`context_window_size`) and its
+ * own fill percentage (`used_percentage`, measured against the auto-compact
+ * window, with the `total_input_tokens` it was computed from). Nothing on the
+ * wire carries either, so this is the only place cmon can read them. It reports
+ * them to the proxy, then runs your own status line command on the same input,
+ * so what you see in the terminal does not change.
  *
  * Env, set by bin/cli.js: CMON_URL (the proxy) and CMON_STATUSLINE_INNER (your
  * status line command, empty when you had none).
@@ -35,11 +36,18 @@ function windowReport(raw) {
   } catch {
     return null;
   }
-  const size = Number(input && input.context_window && input.context_window.context_window_size);
+  const cw = (input && input.context_window) || {};
+  const size = Number(cw.context_window_size);
   const model = input && input.model && input.model.id;
   const sessionId = input && input.session_id;
   if (!Number.isFinite(size) || size <= 0 || typeof model !== 'string' || typeof sessionId !== 'string') return null;
-  return { sessionId, model, size };
+  const report = { sessionId, model, size };
+  // Claude Code's own percentage, against its auto-compact window; null early in a session.
+  if (typeof cw.used_percentage === 'number' && typeof cw.total_input_tokens === 'number' && cw.total_input_tokens > 0) {
+    report.usedPercentage = cw.used_percentage;
+    report.totalInputTokens = cw.total_input_tokens;
+  }
+  return report;
 }
 
 /** Never throws and never waits longer than REPORT_TIMEOUT_MS: the status line must not stall. */

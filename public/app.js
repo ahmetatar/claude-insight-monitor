@@ -51,8 +51,8 @@ const state = {
   sessions: [],
   sessionId: null,
   turns: [],
-  /* model -> the context window Claude Code applies to it in this session. */
-  windows: {},
+  /* What Claude Code's status line reported for this session; see contextReading. */
+  windows: { models: {}, usage: {} },
   turnIndex: -1,
   /* True once the user picks a turn other than the newest one: live turns keep
      streaming in, but the selection stays put instead of jumping to the tail. */
@@ -281,18 +281,40 @@ function contextTokens(turn) {
   return CONTEXT_KEYS.reduce((sum, k) => sum + Number(u[k] || 0), 0);
 }
 
-/* The window Claude Code applies to the session, as its status line reported
-   it to cmon (src/statusline-bridge.js), per model. Nothing on the wire carries
-   it, and the model's API maximum is not it: Claude Code can run a 1M model in
-   a smaller window. Null when the session never reported one; the UI then shows
-   tokens without a percentage rather than guess. */
+/* What Claude Code's status line said about this session (src/statusline-bridge.js);
+   nothing on the wire carries either figure:
+   - models: the context window per model (context_window_size), e.g. 1M.
+   - usage: Claude Code's own used_percentage, keyed by the input tokens it was
+     computed from. It is measured against the auto-compact window (400K by
+     default on 1M models), which is why it reads higher than tokens / window.
+   A turn shows Claude Code's percentage when one was reported for its token
+   count, else tokens / window, else tokens alone: the UI never guesses a size. */
 function bareModel(model) {
   return String(model || '').replace(/\[[^\]]*\]$/, '').trim();
 }
 
 function contextLimit(turn) {
-  const size = Number(state.windows[bareModel(turn && turn.request && turn.request.model)]);
+  const size = Number(state.windows.models[bareModel(turn && turn.request && turn.request.model)]);
   return Number.isFinite(size) && size > 0 ? size : null;
+}
+
+function contextReading(turn) {
+  const used = contextTokens(turn);
+  const window = contextLimit(turn);
+  const reported = state.windows.usage[String(used)];
+  if (used && typeof reported === 'number' && Number.isFinite(reported)) {
+    return {
+      used,
+      window,
+      pct: reported,
+      basis: 'compact',
+      // The ring is drawn on the same scale as the number in its middle.
+      scale: reported > 0 ? (used * 100) / reported : window,
+      format: Number.isInteger(reported) ? FORMATS.pct0 : FORMATS.pct,
+    };
+  }
+  if (window) return { used, window, pct: (used / window) * 100, basis: 'window', scale: window, format: FORMATS.pct };
+  return { used, window: null, pct: null, basis: null, scale: null, format: FORMATS.pct };
 }
 
 /* --------------------------------------------------------------- data */
@@ -342,7 +364,7 @@ async function selectSession(sessionId) {
     fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/windows`).catch(() => ({})),
   ]);
   state.turns = turns;
-  state.windows = windows || {};
+  state.windows = windows && windows.models ? windows : { models: {}, usage: {} };
   loadSessionStats(sessionId).then(() => {
     if (state.sessionId === sessionId) {
       renderTools();
@@ -403,7 +425,7 @@ async function deleteSession(sessionId) {
     } else {
       state.sessionId = null;
       state.turns = [];
-      state.windows = {};
+      state.windows = { models: {}, usage: {} };
       state.turnIndex = -1;
       state.pinned = false;
       renderDetail();
@@ -720,8 +742,9 @@ const GAUGE_C = 2 * Math.PI * GAUGE_R;
 function renderGauge(turn) {
   const svg = el('gauge');
   const usage = usageOf(turn);
-  const limit = contextLimit(turn);
-  const used = contextTokens(turn);
+  const reading = contextReading(turn);
+  const { used } = reading;
+  const limit = reading.scale;
 
   const ns = 'http://www.w3.org/2000/svg';
   const make = (name, attrs) => {
@@ -787,13 +810,24 @@ function renderGauge(turn) {
   }
 
   const pctNode = el('gauge-pct');
-  pctNode.classList.toggle('is-empty', !used || !limit);
-  if (used && limit) countUp(pctNode, 'gauge', (used / limit) * 100, FORMATS.pct);
+  const shown = used && reading.pct != null;
+  pctNode.classList.toggle('is-empty', !shown);
+  if (shown) countUp(pctNode, 'gauge', reading.pct, reading.format);
   else pctNode.textContent = '—';
-  el('gauge-cap').textContent = limit ? `${compactNum(used)} / ${compactNum(limit)}` : `${compactNum(used)} tokens`;
-  el('context-sub').textContent = `${turn.request?.model || 'unknown model'} · ${
-    limit ? `${compactNum(limit)} window` : 'window not reported'
-  }`;
+  const window = reading.window;
+  el('gauge-cap').textContent =
+    reading.basis === 'compact'
+      ? `${compactNum(used)}${window ? ` · ${FORMATS.pct((used / window) * 100)} of ${compactNum(window)}` : ''}`
+      : window
+        ? `${compactNum(used)} / ${compactNum(window)}`
+        : `${compactNum(used)} tokens`;
+  const model = turn.request?.model || 'unknown model';
+  el('context-sub').textContent =
+    reading.basis === 'compact'
+      ? `${model} · % of Claude Code's auto-compact window${window ? ` · ${compactNum(window)} window` : ''}`
+      : window
+        ? `${model} · % of the ${compactNum(window)} window`
+        : `${model} · window not reported`;
 }
 
 /* ------------------------------------------------------------ stat tiles */
@@ -1866,6 +1900,11 @@ function renderTrajectory() {
     const perTurn = (last - first) / (window.length - 1);
     const limit = contextLimit(window[window.length - 1].turn);
     const headroom = limit ? limit - last : null;
+    const latest = contextReading(window[window.length - 1].turn);
+    /* Claude Code compacts before the window is full, and does not say where;
+       its own percentage is the honest pointer to how close that is. */
+    const compactNote =
+      latest.basis === 'compact' ? ` · Claude Code: ${latest.format(latest.pct)} of its auto-compact window` : '';
 
     if (headroom == null) {
       lines.push(
@@ -1876,10 +1915,10 @@ function renderTrajectory() {
     } else if (perTurn > 0) {
       const turnsLeft = Math.floor(headroom / perTurn);
       lines.push(
-        `growing ≈${compactNum(Math.round(perTurn))} tokens per turn · ≈${compactNum(turnsLeft)} turns of headroom below the ${compactNum(limit)} limit`
+        `growing ≈${compactNum(Math.round(perTurn))} tokens per turn · ≈${compactNum(turnsLeft)} turns of headroom below the ${compactNum(limit)} window${compactNote}`
       );
     } else {
-      lines.push(`not growing over the last ${window.length} turns · ${compactNum(headroom)} tokens of headroom`);
+      lines.push(`not growing over the last ${window.length} turns · ${compactNum(headroom)} tokens of headroom${compactNote}`);
     }
   }
 
@@ -2217,8 +2256,8 @@ function renderKpis() {
   /* Context — where the conversation's window stands now, and its slope. */
   if (main.length) {
     const last = main[main.length - 1];
-    const used = contextTokens(last);
-    const limit = contextLimit(last);
+    const reading = contextReading(last);
+    const { used } = reading;
     const window = main.slice(-12);
     const perTurn =
       window.length > 1 ? (contextTokens(window[window.length - 1]) - contextTokens(window[0])) / (window.length - 1) : 0;
@@ -2226,10 +2265,15 @@ function renderKpis() {
     tiles.push({
       label: 'Context now',
       color: THEME.ember,
-      value: limit ? (used / limit) * 100 : used,
-      fmt: limit ? 'pct' : 'compact',
+      value: reading.pct != null ? reading.pct : used,
+      fmt: reading.pct == null ? 'compact' : reading.format === FORMATS.pct0 ? 'pct0' : 'pct',
       key: 'ctx',
-      sub: limit ? `${compactNum(used)} of ${compactNum(limit)}${slope}` : `tokens · window not reported${slope}`,
+      sub:
+        reading.basis === 'compact'
+          ? `of auto-compact · ${compactNum(used)}${reading.window ? ` of ${compactNum(reading.window)}` : ''}${slope}`
+          : reading.window
+            ? `${compactNum(used)} of ${compactNum(reading.window)}${slope}`
+            : `tokens · window not reported${slope}`,
       spark: sparkline(main.map(contextTokens), THEME.ember),
     });
   }
@@ -3022,7 +3066,7 @@ function connectLive() {
   src.addEventListener('window', (evt) => {
     const update = JSON.parse(evt.data);
     if (update.sessionId !== state.sessionId) return;
-    state.windows = update.windows || {};
+    state.windows = update.windows && update.windows.models ? update.windows : { models: {}, usage: {} };
     if (!isBusy()) renderDetail();
   });
   src.onmessage = (evt) => {

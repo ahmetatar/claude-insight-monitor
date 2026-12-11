@@ -204,20 +204,28 @@ set yourself.
 
 ### The context window comes from the status line
 
-No request on the wire says how large a window Claude Code applies to the
-session, and the model's API maximum is not it: Claude Code can run a 1M model
-in a smaller window. Claude Code gives that number only to the status line
-command. So the `claude` that cmon launches gets one more argument,
-`--settings ~/.cmon/statusline-settings-<pid>.json`, whose only content is a
-`statusLine` pointing at `src/statusline-bridge.js`. The bridge reports
-`context_window.context_window_size` to the proxy, then runs your own status
-line command (local, project, then user settings, in that order) on the same
-input, so the terminal shows what it always did. `~/.claude/settings.json` is
-not touched, and the file is removed when cmon exits.
+No request on the wire says how full Claude Code considers the context. Claude
+Code gives that only to the status line command, as two numbers:
+`context_window_size` (the model's window, 1M on current Opus) and
+`used_percentage`, which it measures against its **auto-compact window**, not
+the full one. On 1M models that window defaults to 400K, so 25K tokens read as
+6% in the status line and 2.5% of the window. The auto-compact window itself is
+not reported.
 
-If you pass `--settings` yourself, cmon leaves the status line alone. The window
-is then unknown, and so it is for sessions captured before cmon read the status line: the UI shows
-the token count without a percentage or headroom rather than guess one.
+So the `claude` that cmon launches gets one more argument,
+`--settings ~/.cmon/statusline-settings-<pid>.json`, whose only content is a
+`statusLine` pointing at `src/statusline-bridge.js`. The bridge reports the
+window, `used_percentage` and the `total_input_tokens` it was computed from to
+the proxy, then runs your own status line command (local, project, then user
+settings, in that order) on the same input, so the terminal shows what it always
+did. `~/.claude/settings.json` is not touched, and the file is removed when cmon
+exits.
+
+The gauge shows Claude Code's own percentage on a turn whose token count it
+reported, with tokens / window beside it. Other turns (side calls, subagents)
+show tokens / window. If you pass `--settings` yourself, cmon leaves the status
+line alone; then, and for sessions captured before cmon read the status line,
+the UI shows the token count without a percentage rather than guess a window.
 
 ---
 
@@ -239,7 +247,7 @@ a given turn hides itself rather than showing zeroes.
 
 | Card | What it shows | Layer |
 | --- | --- | --- |
-| **Context window** | A ring: how full the window is, split by input / cache read / cache write, against the window Claude Code applies to the session, as its status line reports it (see [The context window comes from the status line](#the-context-window-comes-from-the-status-line)). When no window was reported, the token count without a percentage. Below it, the four real usage numbers. | — |
+| **Context window** | A ring: how full the window is, split by input / cache read / cache write, as Claude Code's own percentage of its auto-compact window, the same number as its status line, with tokens / window beside it (see [The context window comes from the status line](#the-context-window-comes-from-the-status-line)). When nothing was reported, the token count without a percentage. Below it, the four real usage numbers. | — |
 | **Where the calls go** | Every request in the session sorted into what it actually is, with its share of the spend. | [2](#2--what-the-calls-actually-are) |
 | **Threads** | The session split into the conversation and each subagent: what each spent, what it handed back. Hidden when there is one thread. | [9](#9--threads) |
 | **Cache** | Why the cache behaved as it did: a verdict, the prefix drawn in token space with its breakpoints and the exact point where it stopped matching, the turn's cost, and its no-cache counterfactual. | [1](#1--cache-forensics) |
@@ -697,7 +705,7 @@ src/replay.js           layer 10 — re-sending a captured turn with changes
 
 src/pricing.js          list prices and the cache read/write multipliers
 src/settings-env.js     removes a settings.json key left behind by cmon ≤ 0.1.1
-src/statusline-bridge.js  status line of a launched claude — reports the window, runs yours
+src/statusline-bridge.js  status line of a launched claude — reports window and %, runs yours
 public/                 the UI (no build step — Tailwind + Chart.js from CDN)
 ```
 

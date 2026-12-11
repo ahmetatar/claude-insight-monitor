@@ -100,35 +100,62 @@ function deleteSession(sessionId) {
   return existed;
 }
 
+/* Bounds the per-session file; a session reports once per distinct context size. */
+const MAX_USAGE_POINTS = 5000;
+
 /**
- * The context window Claude Code applies to a session, per model, as its status
- * line reported it: { "claude-opus-5-5": 400000 }. Empty for a session that
- * never reported one (launched without cmon's status line, or captured before
- * cmon read it); the window is then unknown.
+ * What Claude Code's status line said about a session's context:
+ *   models: { "claude-opus-5-5": 1000000 }   context_window_size, per model
+ *   usage:  { "24619": 6 }                   used_percentage, keyed by the
+ *                                            total_input_tokens it was computed from
+ * used_percentage is Claude Code's own figure, measured against its auto-compact
+ * window (400K by default on 1M models), which the status line does not report;
+ * keying it by token count lets the UI show it on the turn it belongs to. Both
+ * are empty for a session that never reported (launched without cmon's status
+ * line, or captured before cmon read it).
  */
 function getWindows(sessionId) {
+  let parsed = null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(windowsFile(sessionId), 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    parsed = JSON.parse(fs.readFileSync(windowsFile(sessionId), 'utf8'));
   } catch {
-    return {};
+    /* none yet */
   }
+  if (!parsed || typeof parsed !== 'object') return { models: {}, usage: {} };
+  // The first format was the models map alone.
+  if (!parsed.models) return { models: parsed, usage: {} };
+  return { models: parsed.models || {}, usage: parsed.usage || {} };
 }
 
-/** Returns the session's windows when this changed them, null when it did not. */
-function recordWindow(sessionId, model, size) {
+/** Returns the session's record when this report changed it, null when it did not. */
+function recordWindow(sessionId, { model, size, totalInputTokens, usedPercentage } = {}) {
   const key = bareModel(model);
   const value = Number(size);
   if (!sessionId || !key || !Number.isFinite(value) || value <= 0) return null;
-  const windows = getWindows(sessionId);
-  if (windows[key] === value) return null;
-  windows[key] = value;
+  const record = getWindows(sessionId);
+  let changed = false;
+  if (record.models[key] !== value) {
+    record.models[key] = value;
+    changed = true;
+  }
+  const tokens = Number(totalInputTokens);
+  const pct = Number(usedPercentage);
+  if (totalInputTokens != null && usedPercentage != null && tokens > 0 && Number.isFinite(pct)) {
+    const k = String(Math.round(tokens));
+    if (record.usage[k] !== pct) {
+      record.usage[k] = pct;
+      changed = true;
+      const keys = Object.keys(record.usage);
+      for (const old of keys.slice(0, Math.max(0, keys.length - MAX_USAGE_POINTS))) delete record.usage[old];
+    }
+  }
+  if (!changed) return null;
   fs.mkdirSync(WINDOWS_DIR, { recursive: true });
   const file = windowsFile(sessionId);
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(windows));
+  fs.writeFileSync(tmp, JSON.stringify(record));
   fs.renameSync(tmp, file);
-  return windows;
+  return record;
 }
 
 function getTurns(sessionId) {
